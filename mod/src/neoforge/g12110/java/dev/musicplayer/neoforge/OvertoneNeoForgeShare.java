@@ -3,8 +3,6 @@ package dev.musicplayer.neoforge;
 import dev.musicplayer.MusicPlayerMod;
 import dev.musicplayer.compat.SharePayload;
 import dev.musicplayer.share.ServerShare;
-import dev.musicplayer.share.ShareNet;
-import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.server.level.ServerPlayer;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.common.Mod;
@@ -19,12 +17,9 @@ public final class OvertoneNeoForgeShare {
     public OvertoneNeoForgeShare(IEventBus modBus) {
         // optional: без него ванильные клиенты не зашли бы на сервер с модом, а мод — на ванильный сервер
         modBus.addListener((RegisterPayloadHandlersEvent event) -> event.registrar("1").optional()
+                // обработчик здесь — только серверный; клиентский регистрируется в OvertoneNeoForge (RegisterClientPayloadHandlersEvent)
                 .playBidirectional(SharePayload.TYPE, SharePayload.CODEC, (payload, ctx) -> {
-                    if (ctx.flow() == PacketFlow.SERVERBOUND) {
-                        if (ctx.player() instanceof ServerPlayer p) ServerShare.receive(p, payload.data());
-                    } else {
-                        ShareNet.received(payload.data());
-                    }
+                    if (ctx.player() instanceof ServerPlayer p) ServerShare.receive(p, payload.data());
                 }));
         ServerShare.setSender((player, data) -> {
             if (player.connection.hasChannel(SharePayload.TYPE)) PacketDistributor.sendToPlayer(player, new SharePayload(data));

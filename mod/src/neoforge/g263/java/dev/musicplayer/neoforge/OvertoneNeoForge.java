@@ -30,6 +30,7 @@ import net.neoforged.fml.loading.FMLPaths;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.RegisterGuiLayersEvent;
 import net.neoforged.neoforge.client.event.RegisterKeyMappingsEvent;
+import net.neoforged.neoforge.client.network.event.RegisterClientPayloadHandlersEvent;
 import net.neoforged.neoforge.client.event.ScreenEvent;
 import net.neoforged.neoforge.client.event.SubmitCustomGeometryEvent;
 import net.neoforged.neoforge.common.NeoForge;
@@ -42,6 +43,9 @@ public final class OvertoneNeoForge {
             var conn = Minecraft.getInstance().getConnection();
             return conn != null && conn.hasChannel(SharePayload.TYPE);
         });
+
+        modBus.addListener((RegisterClientPayloadHandlersEvent event) ->
+                event.register(SharePayload.TYPE, (payload, ctx) -> ShareNet.received(payload.data())));
 
         modBus.addListener((RegisterKeyMappingsEvent event) -> {
             event.registerCategory(Keys.category());
