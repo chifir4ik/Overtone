@@ -1,5 +1,6 @@
 package dev.musicplayer.ui;
 
+import dev.musicplayer.local.LocalPlaylists;
 import dev.musicplayer.font.LyricFonts;
 import dev.musicplayer.fx.SnowFx;
 import dev.musicplayer.fx.SnowStore;
@@ -11,6 +12,7 @@ import dev.musicplayer.compat.ModScreen;
 import dev.musicplayer.MusicPlayerMod;
 import dev.musicplayer.compat.Canvas;
 import dev.musicplayer.config.PlayerConfig;
+import dev.musicplayer.config.SavedPlaylists;
 import dev.musicplayer.config.SessionState;
 import dev.musicplayer.config.TokenStore;
 import dev.musicplayer.controller.PlayerController;
@@ -50,11 +52,13 @@ import java.util.function.DoubleConsumer;
 public class PlayerScreen extends ModScreen {
     private enum Kind { PRIMARY, GHOST, CIRCLE, CIRCLE_BIG, BAR, WAVE, CARD, CHIP }
     private enum Mode { PICKER, LOGIN, MAIN, LISTEN }
-    private enum Icon { NONE, PLAY, PREV, NEXT, VOL, HEART, LEFT, RIGHT, LIKE, SHUFFLE, REPEAT, QUEUE, WAVE, DISLIKE, SHARE }
+    private enum Icon { NONE, PLAY, PREV, NEXT, VOL, HEART, LEFT, RIGHT, LIKE, SHUFFLE, REPEAT, QUEUE, WAVE, DISLIKE, SHARE, HISTORY }
 
     private static final class Btn {
         final Kind kind;
-        final int x, y, w, h;
+        int x, y;
+        final int w, h;
+        Button hit;
         String label = "";
         Icon icon = Icon.NONE;
         Platform plat;
@@ -64,16 +68,26 @@ public class PlayerScreen extends ModScreen {
         BooleanSupplier enabled = () -> true;
         BooleanSupplier visible = () -> true;
         BooleanSupplier on = () -> false;
+        /** Подпись, которая меняется на лету (вкл/выкл); null — постоянная label. */
+        java.util.function.Supplier<String> text;
 
         Btn(Kind kind, int x, int y, int w, int h) { this.kind = kind; this.x = x; this.y = y; this.w = w; this.h = h; }
 
         boolean contains(double mx, double my) { return mx >= x && mx < x + w && my >= y && my < y + h; }
+
+        /** Кнопки, положение которых зависит от содержимого (сердечко у названия), двигаются вместе с подложкой. */
+        void move(int nx, int ny) {
+            if (nx == x && ny == y) return;
+            x = nx; y = ny;
+            if (hit != null) { hit.setX(nx); hit.setY(ny); }
+        }
     }
 
     private static final int BASE_W = 560, BASE_H = 330;
     private static final int ROW_H = 24;
-    private static final int VOL_BAR_W = 64;
-    private static final int VOL_GROUP_W = 120;
+    /** Ползунок громкости короче, если окно узкое: иначе кнопки перемотки заезжали на него. */
+    private int volBarW = 64, volGroupW = 120;
+    private Btn likeBtn, dislikeBtn;
 
     private final PlayerController ctl = PlayerController.I;
     private final List<Btn> btns = new ArrayList<>();
@@ -81,6 +95,12 @@ public class PlayerScreen extends ModScreen {
     private PlayerTheme th;
 
     private EditBox searchBox, tokenBox, field;
+    /** Имя открытого плейлиста из своих файлов: правится прямо на его странице. */
+    private EditBox nameBox;
+    private boolean focusName;
+    /** id плейлиста, в который сейчас накликивают треки из библиотеки; null — обычный список. */
+    private String pickFor;
+    private long deleteArmedAt;
     private int fx, fy, fw, fh;
     private int px, py, pw, ph, lw, rx, rw;
     private int lx, listTop, rows;
@@ -112,6 +132,27 @@ public class PlayerScreen extends ModScreen {
 
     private List<LyricLine> wrappedFor;
     private List<List<FormattedCharSequence>> wrapped = List.of();
+    /** Та же раскладка, но со своими цветами слов (null — строка не покрашена). Ими рисуется текущая строка. */
+    private List<List<FormattedCharSequence>> wrappedColored = List.of();
+    /** Бэк-вокал строки (курсивом под ней) или null. */
+    private List<List<FormattedCharSequence>> wrappedBg = List.of();
+    /** В тексте есть второй голос: строки дуэта разводятся по сторонам. */
+    private boolean duet;
+
+    private int rowsOf(int i) {
+        List<FormattedCharSequence> bg = wrappedBg.size() > i ? wrappedBg.get(i) : null;
+        return wrapped.get(i).size() + (bg == null ? 0 : bg.size());
+    }
+
+    /** Основной голос — слева, второй — справа, оба — по центру. */
+    private int alignX(FormattedCharSequence row, int singer) {
+        int w = rw - 8;
+        return switch (singer) {
+            case LyricLine.SECOND -> rx + 4 + Math.max(0, w - font.width(row));
+            case LyricLine.BOTH -> rx + 4 + Math.max(0, (w - font.width(row)) / 2);
+            default -> rx + 4;
+        };
+    }
     private int[] tops = new int[0];
     private int totalH, wrapW = -1, wrapStamp;
     private double scrollPx = 0, manualPx = 0;
@@ -134,6 +175,7 @@ public class PlayerScreen extends ModScreen {
 
     @Override
     protected void init() {
+        dev.musicplayer.controller.UpdateChecker.checkOnce();
         pc = PlayerConfig.get();
         float k = pc.windowScale / 100f;
         GuiFit.fit(this, Math.round(BASE_W * k) + 16, Math.round(BASE_H * k) + 16);
@@ -151,7 +193,7 @@ public class PlayerScreen extends ModScreen {
         builtAt = System.nanoTime();
         accountBuilt = accountState();
         String oldQuery = searchBox != null ? searchBox.getValue() : SessionState.get().query;
-        searchBox = null; tokenBox = null; field = null;
+        searchBox = null; tokenBox = null; field = null; nameBox = null;
         btns.clear();
 
         // Имя артиста и альбом: клик принимают невидимые ванильные кнопки (добавлены первыми, чтобы ничто не перекрыло).
@@ -168,7 +210,11 @@ public class PlayerScreen extends ModScreen {
         }
     }
 
-    private int accountState() { return ctl.soundcloud.canLike() ? 2 : ctl.soundcloud.isLinked() ? 1 : 0; }
+    /** Меняется, когда привязали или отвязали необязательный аккаунт (SoundCloud, Deezer) или открылась ссылка YouTube. */
+    private int accountState() {
+        return (ctl.soundcloud.canLike() ? 2 : ctl.soundcloud.isLinked() ? 1 : 0)
+                + (ctl.deezer.isLinked() ? 4 : 0) + ctl.youtubeOpened * 8;
+    }
 
     private Mode modeNow() {
         if (ShareClient.I.listening()) return Mode.LISTEN;
@@ -185,12 +231,13 @@ public class PlayerScreen extends ModScreen {
         Button hit = Button.builder(Component.empty(), press -> { if (b.visible.getAsBoolean() && b.enabled.getAsBoolean()) b.click.accept(mouseX); })
                 .bounds(x, y, w, h).build();
         addWidget(hit);
+        b.hit = hit;
         return b;
     }
 
     private EditBox styledField(int x, int y, int w, int h, String hint) {
         fx = x; fy = y; fw = w; fh = h;
-        EditBox box = new EditBox(font, x + 6, y + (h - 9) / 2, w - 12, 10, Component.empty());
+        EditBox box = PlayerTheme.field(new EditBox(font, x + 6, y + (h - 9) / 2, w - 12, 10, Component.empty()));
         box.setBordered(false);
         box.setHint(Component.literal(hint));
         return box;
@@ -213,30 +260,87 @@ public class PlayerScreen extends ModScreen {
                         T.get("login.paste_hint"), ctl::submitToken,
                         saved.isEmpty() ? null : "‹ " + T.get("login.back_saved"), () -> { addAccountMode = false; rebuildWidgets(); }, py + 112);
             } else buildAccountList(saved);
-        } else if (ctl.platform == Platform.SOUNDCLOUD) {
-            buildTokenForm(T.get("login.open_soundcloud"), "https://soundcloud.com/",
-                    T.get("login.sc_hint"), ctl::linkSoundCloud,
-                    "‹ " + T.get("btn.back"), () -> { linkOpen = false; rebuildWidgets(); });
-        } else if (ctl.platform == Platform.SPOTIFY) {
-            buildTokenForm(T.get("login.open_spotify"), "https://developer.spotify.com/dashboard",
-                    T.get("login.sp_hint"), ctl::loginSpotify,
-                    "‹ " + T.get("btn.back"), () -> { pickerOpen = true; rebuildWidgets(); });
-            tokenBox.setValue(ctl.spotify.savedClientId());
+        } else if (ctl.platform != null) {
+            buildAccountLogin(ctl.platform);
         }
         addSettingsButton();
+    }
+
+    /** Строка пояснения на экране входа; bright — то, что надо скопировать как есть (Redirect URI). */
+    private record IntroLine(FormattedCharSequence text, boolean bright) {}
+    private List<IntroLine> loginIntro = List.of();
+
+    private static List<String> introKeys(Platform pl) {
+        return switch (pl) {
+            case SOUNDCLOUD -> List.of("login.sc_1", "login.sc_2");
+            case SPOTIFY -> List.of("login.sp_1", "!Redirect URI: " + dev.musicplayer.provider.SpotifyProvider.REDIRECT, "login.sp_2", "login.sp_3");
+            case YOUTUBE -> List.of("login.yt_1", "login.yt_2");
+            case DEEZER -> List.of("login.dz_1", "login.dz_2");
+            default -> List.of();
+        };
+    }
+
+    private static String loginKey(Platform pl, String part) {
+        String id = switch (pl) {
+            case SOUNDCLOUD -> "sc";
+            case SPOTIFY -> "sp";
+            case YOUTUBE -> "yt";
+            case DEEZER -> "dz";
+            default -> "ya";
+        };
+        return "login." + id + "_" + part;
+    }
+
+    /** Вход или привязка аккаунта (всё, кроме Яндекса): пояснение переносится по словам, форма встаёт под ним. */
+    private void buildAccountLogin(Platform pl) {
+        int w = Math.min(280, pw - 40), cx = px + pw / 2, x = cx - w / 2;
+        int wrapW = Math.min(pw - 40, 380);
+        List<IntroLine> lines = new ArrayList<>();
+        for (String k : introKeys(pl)) {
+            boolean bright = k.startsWith("!");
+            String text = bright ? k.substring(1) : T.get(k);
+            for (FormattedCharSequence l : font.split(Component.literal(text), wrapW)) lines.add(new IntroLine(l, bright));
+        }
+        loginIntro = lines;
+        int top = Math.max(py + 84, py + 46 + lines.size() * 11 + 6);
+        String openLabel, openUrl, hint;
+        Consumer<String> submit;
+        switch (pl) {
+            case SOUNDCLOUD -> { openLabel = "login.open_soundcloud"; openUrl = "https://soundcloud.com/"; hint = "login.sc_hint"; submit = ctl::linkSoundCloud; }
+            case SPOTIFY -> { openLabel = "login.open_spotify"; openUrl = "https://developer.spotify.com/dashboard"; hint = "login.sp_hint"; submit = ctl::loginSpotify; }
+            case YOUTUBE -> { openLabel = "login.open_youtube"; openUrl = "https://music.youtube.com/"; hint = "login.yt_hint"; submit = s -> ctl.openYouTubeLink(s, true); }
+            case DEEZER -> { openLabel = "login.open_deezer"; openUrl = "https://www.deezer.com/"; hint = "login.dz_hint"; submit = ctl::linkDeezer; }
+            default -> { return; }
+        }
+        btn(Kind.GHOST, x, top, w, 20, "1. " + T.get(openLabel), Icon.NONE, mx -> Browser.open(openUrl));
+        tokenBox = styledField(x, top + 26, w, 22, T.get(hint));
+        tokenBox.setMaxLength(16384);
+        field = tokenBox;
+        addRenderableWidget(tokenBox);
+        if (pl == Platform.SPOTIFY) tokenBox.setValue(ctl.spotify.savedClientId());
+        btn(Kind.PRIMARY, x, top + 54, w, 20, "2. " + T.get("login.confirm"), Icon.NONE, mx -> submit.accept(tokenBox.getValue()));
+        int half = (w - 4) / 2;
+        Runnable back = pl.needsLogin ? () -> { pickerOpen = true; rebuildWidgets(); } : () -> { linkOpen = false; rebuildWidgets(); };
+        btn(Kind.GHOST, x, top + 80, half, 18, "‹ " + T.get("btn.back"), Icon.NONE, mx -> back.run());
+        btn(Kind.GHOST, x + half + 4, top + 80, w - half - 4, 18, "? " + T.get("btn.guide_short"), Icon.NONE,
+                mx -> Game.open(new HelpScreen(this, HelpScreen.pageFor(pl))));
     }
 
     private void buildPicker() {
         addSettingsButton();
         Platform[] all = Platform.values();
-        int cardW = pw - 28, x0 = px + 14, y0 = py + 66;
-        // все площадки должны уместиться над кнопкой «Назад»
-        int step = Math.max(40, Math.min(CARD_H + CARD_GAP, (ph - 66 - 34) / all.length));
+        // площадок больше, чем помещается в столбик: раскладываем в две колонки, и все карточки остаются внутри окна
+        int cols = all.length > 4 ? 2 : 1, gap = 8;
+        int x0 = px + 14, y0 = py + 60;
+        int cardW = (pw - 28 - (cols - 1) * gap) / cols;
+        int rowsN = (all.length + cols - 1) / cols;
+        int bottom = py + ph - 32;
+        int step = Math.max(28, Math.min(CARD_H + CARD_GAP, (bottom - y0) / rowsN));
         int cardH = Math.min(CARD_H, step - 6);
         for (int i = 0; i < all.length; i++) {
             Platform pl = all[i];
-            int y = y0 + i * step;
-            Btn card = btn(Kind.CARD, x0, y, cardW, cardH, "", Icon.NONE, mx -> choose(pl));
+            int x = x0 + (i % cols) * (cardW + gap), y = y0 + (i / cols) * step;
+            Btn card = btn(Kind.CARD, x, y, cardW, cardH, "", Icon.NONE, mx -> choose(pl));
             card.plat = pl;
             card.order = i;
             card.enabled = () -> ctl.has(pl);
@@ -260,6 +364,7 @@ public class PlayerScreen extends ModScreen {
     }
 
     private void choose(Platform pl) {
+        pickFor = null;
         pickerOpen = false;
         linkOpen = false;
         page = 0;
@@ -332,10 +437,10 @@ public class PlayerScreen extends ModScreen {
         headerButtonsW = w;
         int hw = 16;
         btn(Kind.GHOST, px + pw - 12 - w - 4 - hw, py + 5, hw, 16, "?", Icon.NONE,
-                mx -> Game.open(new HelpScreen(this)));
+                mx -> Game.open(new HelpScreen(this, ctl.platform == null || pickerOpen ? null : HelpScreen.pageFor(ctl.platform))));
         headerButtonsW = w + 4 + hw;
 
-        int titleEnd = px + 14 + font.width("♪ " + MusicPlayerMod.NAME);
+        int titleEnd = px + 14 + PlayerTheme.current().titleW(font, "♪ " + MusicPlayerMod.NAME);
         chipEnd = titleEnd;
         if ((built == Mode.MAIN || built == Mode.LOGIN) && ctl.platform != null) {
             Platform pl = ctl.platform;
@@ -346,8 +451,10 @@ public class PlayerScreen extends ModScreen {
         }
 
         MusicProvider ap = ctl.active();
-        boolean scLinked = ap == ctl.soundcloud && ctl.soundcloud.isLinked();
-        if (built == Mode.MAIN && ap != null && (ap.platform().needsLogin || scLinked)) {
+        // необязательный аккаунт (SoundCloud, Deezer): «Выйти» только если он привязан
+        boolean optionalLinked = ap == ctl.soundcloud && ctl.soundcloud.isLinked()
+                || ap == ctl.deezer && ctl.deezer.isLinked();
+        if (built == Mode.MAIN && ap != null && (ap.platform().needsLogin || optionalLinked)) {
             String out = T.get("player.logout");
             int ow = font.width(out) + 16;
             btn(Kind.GHOST, px + pw - 12 - headerButtonsW - 4 - ow, py + 5, ow, 16, out, Icon.NONE, mx -> { page = 0; queueMode = false; historyMode = false; addAccountMode = false; ctl.logout(); });
@@ -385,10 +492,9 @@ public class PlayerScreen extends ModScreen {
         String leave = T.get("share.leave");
         btn(Kind.GHOST, rx, cy - 9, font.width(leave) + 20, 18, leave, Icon.NONE, mx -> ShareClient.I.leave());
         btn(Kind.CIRCLE_BIG, rx + rw / 2 - 14, cy - 14, 28, 28, "", Icon.PLAY, mx -> ctl.togglePause());
-        volGroupX = rx + rw - VOL_GROUP_W;
+        layoutVolume();
         btn(Kind.CIRCLE, volGroupX, cy - 9, 18, 18, "", Icon.VOL, mx -> ctl.toggleMute());
-        volBarX = volGroupX + 24;
-        btn(Kind.BAR, volBarX, cy - 7, VOL_BAR_W, 14, "", Icon.NONE, mx -> { draggingVolume = true; setVolumeFromMouse(mx); });
+        btn(Kind.BAR, volBarX, cy - 7, volBarW, 14, "", Icon.NONE, mx -> { draggingVolume = true; setVolumeFromMouse(mx); });
     }
 
     private void renderListen(Canvas g) {
@@ -422,15 +528,21 @@ public class PlayerScreen extends ModScreen {
         int sbW = 50;
         MusicProvider ap = ctl.active();
         boolean likes = ap.supportsLikes();
-        searchBox = styledField(lx, py + 34, lw - sbW - 4, 18, T.get(ctl.platform == Platform.LOCAL ? "player.search_local" : "player.search"));
-        searchBox.setMaxLength(100);
+        searchBox = styledField(lx, py + 34, lw - sbW - 4, 18, T.get(ctl.platform == Platform.LOCAL ? "player.search_local" : ctl.platform == Platform.YOUTUBE ? "player.search_yt" : "player.search"));
+        searchBox.setMaxLength(400);   // сюда вставляют и ссылки
         searchBox.setValue(oldQuery == null ? "" : oldQuery);
         field = searchBox;
         addRenderableWidget(searchBox);
         btn(Kind.PRIMARY, lx + lw - sbW, py + 34, sbW, 18, T.get("player.find"), Icon.NONE, mx -> doSearch());
-        int qW = 62, hW = 56;
-        btn(Kind.GHOST, lx, py + 56, lw - qW - hW - 8, 18, ap.likedLabel(), likes ? Icon.HEART : Icon.NONE, mx -> { page = 0; queueMode = false; historyMode = false; ctl.loadLiked(); });
-        Btn hist = btn(Kind.GHOST, lx + lw - qW - hW - 4, py + 56, hW, 18, T.get("player.history"), Icon.NONE, mx -> { page = 0; historyMode = !historyMode; queueMode = false; });
+        // Раньше ширины были зашиты: «Любимые» с сердечком не влезали в свои 36 px и залезали на «Историю».
+        // Теперь ширины считаются по тексту, а если места мало, «История» и «Очередь» становятся значками.
+        int needL = (likes ? PlayerTheme.HEART_W + 6 : 0) + font.width(ap.likedLabel()) + 14;
+        int needH = font.width(T.get("player.history")) + 14;
+        int needQ = font.width(T.get("player.queue") + " 99") + 14;
+        compactRow = needL + needH + needQ + 8 > lw;
+        int qW = compactRow ? 34 : needQ, hW = compactRow ? 22 : needH;
+        btn(Kind.GHOST, lx, py + 56, lw - qW - hW - 8, 18, ap.likedLabel(), likes ? Icon.HEART : Icon.NONE, mx -> { page = 0; queueMode = false; historyMode = false; pickFor = null; ctl.loadLiked(); });
+        Btn hist = btn(Kind.GHOST, lx + lw - qW - hW - 4, py + 56, hW, 18, T.get("player.history"), compactRow ? Icon.HISTORY : Icon.NONE, mx -> { page = 0; historyMode = !historyMode; queueMode = false; });
         hist.on = () -> historyMode;
         btn(Kind.GHOST, lx + lw - qW, py + 56, qW, 18, T.get("player.queue"), Icon.QUEUE, mx -> { page = 0; queueMode = !queueMode; historyMode = false; });
 
@@ -438,10 +550,36 @@ public class PlayerScreen extends ModScreen {
             btn(Kind.WAVE, lx, py + 78, lw, 22, "", Icon.WAVE, mx -> { page = 0; queueMode = false; historyMode = false; ctl.toggleWave(); });
         } else if (ctl.platform == Platform.SOUNDCLOUD) {
             buildSoundCloudAccountButtons(lx, lw);
-        } else if (ctl.platform == Platform.LOCAL) {
+        } else if (ctl.platform == Platform.YOUTUBE) {
             int half = (lw - 4) / 2;
-            btn(Kind.GHOST, lx, py + 78, half, 22, T.get("player.folder"), Icon.NONE, mx -> ctl.openLocalFolder());
-            btn(Kind.GHOST, lx + half + 4, py + 78, lw - half - 4, 22, T.get("player.refresh"), Icon.NONE, mx -> ctl.local.refresh());
+            btn(Kind.GHOST, lx, py + 78, half, 22, T.get("entity.mine"), Icon.NONE,
+                    mx -> { page = 0; queueMode = false; historyMode = false; ctl.open(MusicEntity.MINE); });
+            btn(Kind.GHOST, lx + half + 4, py + 78, lw - half - 4, 22, T.get("player.yt_link"), Icon.NONE, mx -> { linkOpen = true; rebuildWidgets(); });
+        } else if (ctl.platform == Platform.DEEZER) {
+            if (!ctl.deezer.isLinked()) {
+                btn(Kind.GHOST, lx, py + 78, lw, 22, T.get("player.dz_link"), Icon.NONE,
+                        mx -> { linkOpen = true; rebuildWidgets(); });
+            } else {
+                btn(Kind.GHOST, lx, py + 78, lw, 22, T.get("entity.mine"), Icon.NONE,
+                        mx -> { page = 0; queueMode = false; historyMode = false; ctl.open(MusicEntity.MINE); });
+            }
+        } else if (ctl.platform == Platform.APPLE) {
+            Btn full = btn(Kind.GHOST, lx, py + 78, lw, 22, "", Icon.NONE, mx -> { pc.fullTracksViaYoutube = !pc.fullTracksViaYoutube; pc.save(); });
+            full.on = () -> pc.fullTracksViaYoutube;
+            full.text = () -> T.get("player.full_tracks", T.get(pc.fullTracksViaYoutube ? "opt.on" : "opt.off"));
+        } else if (ctl.platform == Platform.SPOTIFY) {
+            Btn smart = btn(Kind.GHOST, lx, py + 78, lw, 22, "", Icon.NONE, mx -> ctl.setSmartShuffle(!ctl.smartShuffle || !ctl.shuffle));
+            smart.on = () -> ctl.smartShuffle && ctl.shuffle;
+            smart.text = () -> "✦ " + T.get("player.smart_btn", T.get(ctl.smartShuffle && ctl.shuffle ? "opt.on" : "opt.off"));
+        } else if (ctl.platform == Platform.LOCAL) {
+            // на узком окне «Обновить» становится значком: три подписи в ряд не влезают
+            String again = T.get("player.refresh");
+            int fW = font.width(T.get("player.folder")) + 10, rW = font.width(again) + 10;
+            if (font.width(T.get("entity.mine")) + 10 + fW + rW + 8 > lw) { again = "↻"; rW = 20; }
+            btn(Kind.GHOST, lx, py + 78, lw - fW - rW - 8, 22, T.get("entity.mine"), Icon.NONE,
+                    mx -> { page = 0; queueMode = false; historyMode = false; pickFor = null; ctl.openLocalPlaylist(""); });
+            btn(Kind.GHOST, lx + lw - rW - fW - 4, py + 78, fW, 22, T.get("player.folder"), Icon.NONE, mx -> ctl.openLocalFolder());
+            btn(Kind.GHOST, lx + lw - rW, py + 78, rW, 22, again, Icon.NONE, mx -> ctl.local.refresh());
         }
 
         builtSig = viewSig();
@@ -451,7 +589,46 @@ public class PlayerScreen extends ModScreen {
         if (pg != null) {
             btn(Kind.GHOST, lx, top, 54, 18, "‹ " + T.get("btn.back"), Icon.NONE, mx -> ctl.back());
             if (!pg.tracks().isEmpty()) btn(Kind.PRIMARY, lx + lw - 74, top, 74, 18, "▶ " + T.get("browse.play_all"), Icon.NONE, mx -> ctl.playAll(ctl.page()));
+            if (savable(pg)) {
+                Btn save = btn(Kind.GHOST, lx + lw - 74 - 20, top, 18, 18, "", Icon.NONE,
+                        mx -> ctl.savePlaylist(pg.source(), !SavedPlaylists.contains(pg.source().id())));
+                save.on = () -> SavedPlaylists.contains(pg.source().id());
+                save.text = () -> SavedPlaylists.contains(pg.source().id()) ? "✔" : "+";
+            }
             top += 22;
+            if (pg == localPlaylist()) {
+                String id = pg.source().id();
+                Btn del = btn(Kind.GHOST, lx + lw - 74 - 20, top - 22, 18, 18, "", Icon.NONE, mx -> {
+                    if (deleteArmed()) { deleteArmedAt = 0; page = 0; ctl.deleteLocalPlaylist(id); return; }
+                    deleteArmedAt = System.currentTimeMillis();
+                    ctl.status = T.get("pl.delete_sure");
+                });
+                del.on = this::deleteArmed;
+                del.text = () -> deleteArmed() ? "?" : "×";
+                int addW = Math.min(lw / 2, font.width(T.get("pl.add")) + 12);
+                nameBox = PlayerTheme.field(new EditBox(font, lx + 6, top + 5, lw - addW - 4 - 12, 10, Component.empty()));
+                nameBox.setBordered(false);
+                nameBox.setMaxLength(60);
+                nameBox.setHint(Component.literal(T.get("pl.name")));
+                LocalPlaylists.Info info = LocalPlaylists.get(id);
+                nameBox.setValue(info == null ? pg.source().title() : info.name());
+                nameBox.setResponder(s -> LocalPlaylists.rename(id, s));
+                addRenderableWidget(nameBox);
+                if (focusName) { setFocused(nameBox); nameBox.setFocused(true); nameBox.setHighlightPos(0); }
+                focusName = false;
+                btn(Kind.GHOST, lx + lw - addW, top, addW, 18, T.get("pl.add"), Icon.NONE,
+                        mx -> { page = 0; queueMode = false; historyMode = false; pickFor = id; ctl.loadLiked(); });
+                top += 22;
+            }
+        } else if (picking()) {
+            String id = pickFor;
+            int allW = Math.min(lw / 2, font.width(T.get("pl.all_remove")) + 14);
+            btn(Kind.PRIMARY, lx, top, lw - allW - 4, 18, "✔ " + T.get("pl.done"), Icon.NONE, mx -> { page = 0; pickFor = null; ctl.openLocalPlaylist(id); });
+            Btn all = btn(Kind.GHOST, lx + lw - allW, top, allW, 18, "", Icon.NONE,
+                    mx -> ctl.setInPlaylist(id, ctl.results, !allPicked()));
+            all.enabled = () -> !ctl.results.isEmpty();
+            all.text = () -> T.get(allPicked() ? "pl.all_remove" : "pl.all_add");
+            top += 34;
         }
         List<PlayerController.Tab> tabs = visibleTabs();
         if (!tabs.isEmpty()) {
@@ -466,11 +643,18 @@ public class PlayerScreen extends ModScreen {
         listTop = top;
         int listBottom = py + ph - 34;
         rows = Math.max(1, (listBottom - listTop) / ROW_H);
+        boolean removable = localRows();
+        int acts = removable ? 3 : 2;
         for (int i = 0; i < rows; i++) {
             final int row = i;
             int ry = listTop + i * ROW_H;
-            rowButton(lx, ry, lw - ACT_W * 2 - 4, () -> {
+            if (removable) rowButton(lx + lw - ACT_W * 3 - 4, ry, ACT_W, () -> {
+                Track t = trackAt(page * rows + row);
+                if (t != null) removeRow(t);
+            });
+            rowButton(lx, ry, lw - ACT_W * acts - 4 - (removable ? 2 : 0), () -> {
                 int idx = page * rows + row;
+                if (pick(idx)) return;
                 if (historyMode) { ctl.playHistory(idx); return; }
                 if (queueMode) { ctl.playQueued(idx); return; }
                 if (waveShown()) { ctl.playWaveIndex(idx); return; }
@@ -478,6 +662,7 @@ public class PlayerScreen extends ModScreen {
                 if (idx >= list.size()) return;
                 if (list.get(idx) instanceof MusicEntity e) {
                     if (e.kind() == MusicEntity.Kind.STATION) ctl.startStation(e);
+                    else if (e.isNew()) { page = 0; focusName = true; ctl.createLocalPlaylist(); }
                     else ctl.open(e);
                 }
                 else {
@@ -488,11 +673,14 @@ public class PlayerScreen extends ModScreen {
             });
             rowButton(lx + lw - ACT_W * 2 - 2, ry, ACT_W, () -> {
                 int idx = page * rows + row;
+                if (pick(idx)) return;
                 if (queueMode) ctl.queueMoveUp(idx);
+                else if (localPlaylist() != null) ctl.playlistMoveUp(idx);
                 else if (trackAt(idx) != null) ctl.addToQueue(trackAt(idx));
             });
             rowButton(lx + lw - ACT_W, ry, ACT_W, () -> {
                 int idx = page * rows + row;
+                if (pick(idx)) return;
                 if (queueMode) ctl.queueRemove(idx);
                 else if (trackAt(idx) != null) ctl.playNext(trackAt(idx));
             });
@@ -523,36 +711,59 @@ public class PlayerScreen extends ModScreen {
         });
         seek.enabled = () -> ctl.current != null && !ctl.idle;
 
-        int mw1 = 64, mw2 = 84, mgap = 6, mx0 = rx + (rw - mw1 - mw2 - mgap) / 2;
+        // ширины по тексту («✦ Smart Shuffle» длиннее «Случайно»), но не шире места между временем слева и справа
+        int timeRoom = font.width("00:00") + 8;
+        int mw1 = Math.max(font.width(T.get("player.shuffle")), font.width("✦ " + T.get("player.smart"))) + 12;
+        int mw2 = font.width(T.get("player.repeat", T.get("repeat.one"))) + 12;
+        for (PlayerController.Repeat rp : PlayerController.Repeat.values())
+            mw2 = Math.max(mw2, font.width(T.get("player.repeat", T.get("repeat." + rp.name().toLowerCase()))) + 12);
+        int mgap = 6, room = rw - timeRoom * 2;
+        if (mw1 + mw2 + mgap > room) { int k = Math.max(40, (room - mgap) / 2); mw1 = Math.min(mw1, k); mw2 = Math.min(mw2, k); }
+        int mx0 = rx + (rw - mw1 - mw2 - mgap) / 2;
         btn(Kind.GHOST, mx0, by + 8, mw1, 12, "", Icon.SHUFFLE, mx -> ctl.toggleShuffle());
         btn(Kind.GHOST, mx0 + mw1 + mgap, by + 8, mw2, 12, "", Icon.REPEAT, mx -> ctl.cycleRepeat());
 
-        Btn like = btn(Kind.CIRCLE, rx + rw - 18, py + 32, 18, 18, "", Icon.LIKE, mx -> ctl.toggleLike());
-        like.enabled = () -> ctl.canLike(ctl.current);
-        like.visible = () -> ctl.canLike(ctl.current);
-        Btn dis = btn(Kind.CIRCLE, rx + rw - 40, py + 32, 18, 18, "", Icon.DISLIKE, mx -> ctl.waveDislike());
-        dis.enabled = () -> ctl.current != null && ctl.waveActive;
-        dis.visible = () -> ctl.waveActive;
+        // положение по вертикали уточняется при отрисовке: сердечко стоит вровень с названием трека
+        likeBtn = btn(Kind.CIRCLE, rx + rw - 18, py + 32, 18, 18, "", Icon.LIKE, mx -> ctl.toggleLike());
+        likeBtn.enabled = () -> ctl.canLike(ctl.current);
+        likeBtn.visible = () -> ctl.canLike(ctl.current);
+        dislikeBtn = btn(Kind.CIRCLE, rx + rw - 40, py + 32, 18, 18, "", Icon.DISLIKE, mx -> ctl.waveDislike());
+        dislikeBtn.enabled = () -> ctl.current != null && ctl.waveActive;
+        dislikeBtn.visible = () -> ctl.waveActive;
 
-        int groupCx = rx + (rw - VOL_GROUP_W) / 2;
-        int x = groupCx - 82;
+        layoutVolume();
+        // кнопки −10/+10 только если влезают: на узком окне они заезжали на громкость и на список слева
+        int avail = volGroupX - 8 - rx;
+        boolean seekBtns = avail >= 172;
+        int groupW = seekBtns ? 164 : 88;
+        int x = rx + Math.max(0, (avail - groupW) / 2);
         BooleanSupplier hasTrack = () -> ctl.current != null;
         BooleanSupplier playing = () -> ctl.current != null && !ctl.idle;
-        btn(Kind.GHOST, x, cy - 9, 30, 18, "-10", Icon.NONE, mx -> ctl.seekBy(-10_000)).enabled = playing;
-        x += 38;
+        if (seekBtns) {
+            btn(Kind.GHOST, x, cy - 9, 30, 18, "-10", Icon.NONE, mx -> ctl.seekBy(-10_000)).enabled = playing;
+            x += 38;
+        }
         btn(Kind.CIRCLE, x, cy - 11, 22, 22, "", Icon.PREV, mx -> ctl.prev()).enabled = hasTrack;
         x += 30;
         btn(Kind.CIRCLE_BIG, x, cy - 14, 28, 28, "", Icon.PLAY, mx -> ctl.togglePause()).enabled = hasTrack;
         x += 36;
         btn(Kind.CIRCLE, x, cy - 11, 22, 22, "", Icon.NEXT, mx -> ctl.next()).enabled = hasTrack;
         x += 30;
-        btn(Kind.GHOST, x, cy - 9, 30, 18, "+10", Icon.NONE, mx -> ctl.seekBy(10_000)).enabled = playing;
+        if (seekBtns) btn(Kind.GHOST, x, cy - 9, 30, 18, "+10", Icon.NONE, mx -> ctl.seekBy(10_000)).enabled = playing;
 
-        volGroupX = rx + rw - VOL_GROUP_W;
         btn(Kind.CIRCLE, volGroupX, cy - 9, 18, 18, "", Icon.VOL, mx -> ctl.toggleMute());
-        volBarX = volGroupX + 24;
-        btn(Kind.BAR, volBarX, cy - 7, VOL_BAR_W, 14, "", Icon.NONE, mx -> { draggingVolume = true; setVolumeFromMouse(mx); });
+        btn(Kind.BAR, volBarX, cy - 7, volBarW, 14, "", Icon.NONE, mx -> { draggingVolume = true; setVolumeFromMouse(mx); });
     }
+
+    /** Группа громкости справа: ползунок короче на узком окне, подпись «100%» всегда внутри окна. */
+    private void layoutVolume() {
+        volBarW = rw < 300 ? 44 : 64;
+        volGroupW = 24 + volBarW + 6 + font.width("100%") + 2;
+        volGroupX = rx + rw - volGroupW;
+        volBarX = volGroupX + 24;
+    }
+
+    private boolean compactRow;
 
     private static final int ACT_W = 16;
 
@@ -572,7 +783,8 @@ public class PlayerScreen extends ModScreen {
             if (pg.entities().isEmpty()) return pg.tracks();
             return ctl.tab == PlayerController.Tab.ALBUMS ? pg.entities() : pg.tracks();
         }
-        if (ctl.platform == Platform.YANDEX) {
+        MusicProvider ap = ctl.active();
+        if (ap != null && !ap.searchKinds().isEmpty()) {
             return switch (ctl.tab) {
                 case ARTISTS -> ctl.artists;
                 case ALBUMS -> ctl.albums;
@@ -581,13 +793,44 @@ public class PlayerScreen extends ModScreen {
                 default -> ctl.results;
             };
         }
-        if (ctl.platform == Platform.SPOTIFY) {
-            return switch (ctl.tab) {
-                case PLAYLISTS -> ctl.playlists;
-                default -> ctl.results;
-            };
-        }
         return ctl.results;
+    }
+
+    /** Свои файлы: у строки есть ещё кнопка «×» — убрать трек из библиотеки (сам файл остаётся на диске). */
+    private boolean localRows() {
+        return ctl.platform == Platform.LOCAL && !queueMode && !historyMode && !waveShown()
+                && (localPlaylist() != null || ctl.page() == null && !picking());
+    }
+
+    /** Открытый плейлист из своих файлов или null. */
+    private Page localPlaylist() {
+        Page pg = ctl.page();
+        return ctl.platform == Platform.LOCAL && pg != null && !pg.source().isMine() && !queueMode && !historyMode ? pg : null;
+    }
+
+    private boolean picking() {
+        return pickFor != null && ctl.platform == Platform.LOCAL && ctl.page() == null && !queueMode && !historyMode;
+    }
+
+    private boolean picked(Track t) { return LocalPlaylists.containsAll(pickFor, List.of(t.id())); }
+
+    private boolean allPicked() { return pickFor != null && LocalPlaylists.containsAll(pickFor, ctl.results.stream().map(Track::id).toList()); }
+
+    /** Режим «+ Треки»: клик по строке кладёт трек в плейлист или убирает из него. */
+    private boolean pick(int idx) {
+        if (!picking()) return false;
+        Track t = trackAt(idx);
+        if (t != null) ctl.setInPlaylist(pickFor, List.of(t), !picked(t));
+        return true;
+    }
+
+    private boolean deleteArmed() { return System.currentTimeMillis() - deleteArmedAt < 3000; }
+
+    /** «×» в строке: из плейлиста, если он открыт, иначе из библиотеки. */
+    private void removeRow(Track t) {
+        Page pl = localPlaylist();
+        if (pl != null) ctl.setInPlaylist(pl.source().id(), List.of(t), false);
+        else ctl.removeLocal(t);
     }
 
     private Track hoveredTrack() {
@@ -601,15 +844,21 @@ public class PlayerScreen extends ModScreen {
     }
 
     private List<PlayerController.Tab> visibleTabs() {
-        if (queueMode || historyMode || waveShown() || (ctl.platform != Platform.YANDEX && ctl.platform != Platform.SPOTIFY)) return List.of();
+        MusicProvider ap = ctl.active();
+        if (queueMode || historyMode || waveShown() || ap == null || ap.searchKinds().isEmpty()) return List.of();
         Page pg = ctl.page();
         if (pg != null) {
             return !pg.tracks().isEmpty() && !pg.entities().isEmpty()
                     ? List.of(PlayerController.Tab.TRACKS, PlayerController.Tab.ALBUMS) : List.of();
         }
-        if (ctl.platform == Platform.SPOTIFY) return List.of(PlayerController.Tab.TRACKS, PlayerController.Tab.PLAYLISTS);
-        return List.of(PlayerController.Tab.TRACKS, PlayerController.Tab.ARTISTS, PlayerController.Tab.ALBUMS, PlayerController.Tab.PLAYLISTS,
-                PlayerController.Tab.STATIONS);
+        java.util.Set<MusicEntity.Kind> kinds = ap.searchKinds();
+        List<PlayerController.Tab> out = new ArrayList<>();
+        out.add(PlayerController.Tab.TRACKS);
+        if (kinds.contains(MusicEntity.Kind.ARTIST)) out.add(PlayerController.Tab.ARTISTS);
+        if (kinds.contains(MusicEntity.Kind.ALBUM)) out.add(PlayerController.Tab.ALBUMS);
+        if (kinds.contains(MusicEntity.Kind.PLAYLIST)) out.add(PlayerController.Tab.PLAYLISTS);
+        if (kinds.contains(MusicEntity.Kind.STATION)) out.add(PlayerController.Tab.STATIONS);
+        return out;
     }
 
     private String tabLabel(PlayerController.Tab tb) {
@@ -625,7 +874,14 @@ public class PlayerScreen extends ModScreen {
 
     /** Меняется, когда нужно пересобрать кнопки: открылась страница, пропали или появились вкладки. */
     private int viewSig() {
-        return System.identityHashCode(ctl.page()) * 31 + visibleTabs().size() * 7 + (queueMode ? 1 : 0) + (waveShown() ? 2 : 0) + (historyMode ? 4 : 0);
+        return System.identityHashCode(ctl.page()) * 31 + visibleTabs().size() * 7 + (queueMode ? 1 : 0) + (waveShown() ? 2 : 0) + (historyMode ? 4 : 0) + (picking() ? 16 : 0)
+                + (ctl.platform == null ? 0 : ctl.platform.ordinal() * 1000);
+    }
+
+    /** Плейлист или альбом YouTube можно сохранить в «Мои плейлисты» кнопкой «+» в шапке страницы. */
+    private boolean savable(Page pg) {
+        return ctl.platform == Platform.YOUTUBE && !pg.tracks().isEmpty() && !pg.source().isMine()
+                && (pg.source().kind() == MusicEntity.Kind.PLAYLIST || pg.source().kind() == MusicEntity.Kind.ALBUM);
     }
 
     private boolean waveShown() { return ctl.waveActive && ctl.waveView; }
@@ -640,17 +896,48 @@ public class PlayerScreen extends ModScreen {
 
     private int maxPage() { return Math.max(0, (items().size() - 1) / Math.max(1, rows)); }
 
-    private void setVolumeFromMouse(double mx) { ctl.setVolume((float) clamp01((mx - volBarX) / VOL_BAR_W)); }
+    private void setVolumeFromMouse(double mx) { ctl.setVolume((float) clamp01((mx - volBarX) / volBarW)); }
 
     private static boolean hit(int mx, int my, int x, int y, int w, int h) { return w > 0 && mx >= x && mx < x + w && my >= y && my < y + h; }
 
     private static void setRect(int[] r, int x, int y, int w, int h) { r[0] = x; r[1] = y; r[2] = w; r[3] = h; }
+
+    private final int[] updRect = new int[4];
+
+    /**
+     * Вышла новая версия на CurseForge: аккуратная плашка над окном (или под ним, если сверху нет места).
+     * Клик открывает страницу с файлами, «×» прячет до следующего запуска.
+     */
+    private void drawUpdate(Canvas g) {
+        String v = dev.musicplayer.controller.UpdateChecker.available();
+        updRect[2] = 0;
+        if (v == null || transitioning()) return;
+        String s = "✦ " + T.get("update.available", v);
+        int w = Math.min(pw, font.width(s) + 30), h = 13;
+        int y = py >= 17 ? py - 16 : py + ph + 3;
+        if (y + h > height) return;
+        int x = px + (pw - w) / 2;
+        setRect(updRect, x, y, w, h);
+        boolean hov = hit(mouseX, mouseY, x, y, w, h);
+        float pulse = 0.5f + 0.5f * (float) Math.sin(System.nanoTime() / 4e8);
+        Shapes.fill(g, x, y, w, h, 4, PlayerTheme.argb(0x0E0E12, 220));
+        Shapes.ring(g, x, y, w, h, 4, PlayerTheme.argb(th.accentRgb, Math.round(110 + 120 * pulse)));
+        g.text(font, ellipsize(s, w - 26), x + 8, y + 3, hov ? th.accentHover : 0xFFFFFFFF, true);
+        boolean xh = hit(mouseX, mouseY, x + w - 14, y, 14, h);
+        g.text(font, "×", x + w - 11, y + 2, xh ? 0xFFFF6B6B : 0xFF9A9AA6, true);
+    }
 
     /** Клик по имени артиста или названию альбома под обложкой открывает его страницу. */
     @Override
     protected boolean onClick(double ex, double ey, int button, boolean doubleClick) {
         mouseX = (int) ex;
         mouseY = (int) ey;
+        if (updRect[2] > 0 && hit(mouseX, mouseY, updRect[0], updRect[1], updRect[2], updRect[3])) {
+            if (mouseX >= updRect[0] + updRect[2] - 14) dev.musicplayer.controller.UpdateChecker.dismiss();
+            else dev.musicplayer.util.Browser.open(dev.musicplayer.controller.UpdateChecker.PAGE);
+            return true;
+        }
+        if (Slots.hit(mouseX, mouseY)) { Slots.spin(); return true; }   // однорукий бандит стиля «Казино»
         snow.press(true);   // любая кнопка: в некоторых версиях левая приходит под другим номером
         if (built == Mode.MAIN && ctl.current != null) {
             if (hit(mouseX, mouseY, artistRect[0], artistRect[1], artistRect[2], artistRect[3])) { page = 0; queueMode = false; historyMode = false; ctl.openArtistOf(ctl.current); return true; }
@@ -668,7 +955,7 @@ public class PlayerScreen extends ModScreen {
         int lh = font.lineHeight + 2, origin = lyTop + (lyBottom - lyTop) / 2;
         for (int i = 0; i < wrapped.size(); i++) {
             int y = origin + tops[i] - (int) scrollPx;
-            int h = wrapped.get(i).size() * lh;
+            int h = rowsOf(i) * lh;
             if (y < lyTop || y + h > lyBottom) continue;
             if (my >= y - 4 && my < y + h + 4) return i;
         }
@@ -699,6 +986,7 @@ public class PlayerScreen extends ModScreen {
         }
         int account = accountState();
         if (linkOpen && account != accountBuilt) linkOpen = false;
+        if (ctl.platform != Platform.LOCAL) pickFor = null;
         boolean codeNow = ctl.yandexCode != null && built == Mode.LOGIN;
         if (modeNow() != built || account != accountBuilt || codeNow != codeBuilt
                 || (built == Mode.MAIN && viewSig() != builtSig)) rebuildWidgets();
@@ -733,12 +1021,12 @@ public class PlayerScreen extends ModScreen {
     @Override
     public boolean mouseScrolled(double mx0, double my0, double sx, double sy) {
         double mx = mouseX, my = mouseY;
-        if (built == Mode.LISTEN && mx >= volGroupX && mx < volGroupX + VOL_GROUP_W && my >= cy - 12 && my < cy + 12) {
+        if (built == Mode.LISTEN && mx >= volGroupX && mx < volGroupX + volGroupW && my >= cy - 12 && my < cy + 12) {
             ctl.changeVolume(sy > 0 ? 0.05f : -0.05f);
             return true;
         }
         if (built == Mode.MAIN) {
-            if (mx >= volGroupX && mx < volGroupX + VOL_GROUP_W && my >= cy - 12 && my < cy + 12) {
+            if (mx >= volGroupX && mx < volGroupX + volGroupW && my >= cy - 12 && my < cy + 12) {
                 ctl.changeVolume(sy > 0 ? 0.05f : -0.05f);
                 return true;
             }
@@ -756,14 +1044,16 @@ public class PlayerScreen extends ModScreen {
     protected boolean onKey(KeyInput event) {
         int key = event.key();
         boolean searching = searchBox != null && searchBox.isFocused();
-        boolean typing = searching || (tokenBox != null && tokenBox.isFocused());
+        boolean naming = nameBox != null && nameBox.isFocused();
+        boolean typing = searching || naming || (tokenBox != null && tokenBox.isFocused());
         if (typing) {
             if (searching && (key == Keys.ENTER || key == Keys.KP_ENTER)) { doSearch(); return true; }
+            if (naming && (key == Keys.ENTER || key == Keys.KP_ENTER)) { nameBox.setFocused(false); setFocused(null); return true; }
             return super.onKey(event);
         }
-        if (key == Keys.DELETE && ctl.platform == Platform.LOCAL && !queueMode) {
+        if (key == Keys.DELETE && localRows()) {
             Track hovered = hoveredTrack();
-            if (hovered != null) { ctl.removeLocal(hovered); return true; }
+            if (hovered != null) { removeRow(hovered); return true; }
         }
         Hotkeys.Action a = Hotkeys.actionFor(event);
         if (a == Hotkeys.Action.OPEN_PLAYER) { onClose(); return true; }
@@ -781,22 +1071,24 @@ public class PlayerScreen extends ModScreen {
         int r = th.radius;
 
         th.window(g, px, py, pw, ph);
-        g.fill(px + 10, py + 24, px + pw - 10, py + 25, PlayerTheme.argb(0xFFFFFF, 16));
+        g.fill(px + 10, py + 24, px + pw - 10, py + 25, th.line);
         boolean snowing = pc.snowOn() && !transitioning();
         if (snowing) {
+            snow.shelf(Slots.shelf());
             snow.update(dt, px, py, pw, ph, mx, my, snow.pressed(), pc.snowPlay);
             snow.drawFlakes(g::rect);   // за содержимым окна: на текст не ложится
         }
 
         String title = "♪ " + MusicPlayerMod.NAME;
-        g.text(font, title, px + 14, py + 9, th.accent);
+        th.drawTitle(g, font, title, px + 14, py + 9);
         int leftEnd = chipEnd;
         MusicProvider ap = ctl.active();
         String acc = ap == null || built == Mode.PICKER ? "" : ap.accountName();
-        if (!acc.isEmpty()) {
-            int accRoom = Math.max(30, px + pw - 12 - headerButtonsW - 8 - (chipEnd + 6) - 10);
+        int accRoom = px + pw - 12 - headerButtonsW - 8 - (chipEnd + 6) - 10;
+        if (!acc.isEmpty() && accRoom >= 24) {
+            // раньше ширина была не меньше 30 px даже без места, и имя аккаунта залезало под кнопки шапки
             String shownAcc = ellipsize("· " + acc, accRoom);
-            g.text(font, shownAcc, chipEnd + 6, py + 9, PlayerTheme.TEXT_DIM);
+            g.text(font, shownAcc, chipEnd + 6, py + 9, th.headDim());
             leftEnd = chipEnd + 6 + font.width(shownAcc);
         }
         boolean longStatus = !drawShortStatus(g, leftEnd);
@@ -813,11 +1105,16 @@ public class PlayerScreen extends ModScreen {
         Hit.place(albumHit, albumRect, mainNow);
 
         drawField(g);
-        for (Btn b : btns) drawBtn(g, b);
+        for (Btn b : btns) {
+            // скрытая кнопка не должна ловить клик: иначе она съедает его у кнопки, что нарисована на её месте
+            if (b.hit != null) b.hit.visible = b.visible.getAsBoolean();
+            drawBtn(g, b);
+        }
 
         if (!transitioning()) drawWidgets(g, mx, my, delta);
+        drawUpdate(g);
         if (longStatus) drawLongStatus(g);
-        if (snowing) snow.drawGround(g::rect, th.accent);
+        if (snowing) snow.drawGround(new SnowPaint(g), th.accent);
 
         float shown = Math.min(1f, (System.nanoTime() - builtAt) / 180_000_000f);
         if (!transitioning() && shown < 1f && built != Mode.PICKER)
@@ -828,17 +1125,22 @@ public class PlayerScreen extends ModScreen {
         return current + ((on ? 1f : 0f) - current) * (1f - (float) Math.exp(-dt * 16f));
     }
 
-    private static int blend(int from, int to, float t) { return 0xFF000000 | PlayerTheme.mix(from, to, t); }
+    /** С прозрачностью: у «Жидкого стекла» кнопки полупрозрачные. */
+    private static int blend(int from, int to, float t) { return Shapes.lerpArgb(from, to, t); }
 
     private static int fade(int argb, float k) {
         return (Math.round((argb >>> 24) * Math.max(0f, Math.min(1f, k))) << 24) | (argb & 0xFFFFFF);
     }
 
     private void drawField(Canvas g) {
-        if (field == null) return;
+        if (field != null) drawField(g, fx, fy, fw, fh, field.isFocused());
+        if (nameBox != null) drawField(g, nameBox.getX() - 6, nameBox.getY() - 5, nameBox.getWidth() + 12, 18, nameBox.isFocused());
+    }
+
+    private void drawField(Canvas g, int x, int y, int w, int h, boolean focused) {
         int br = Math.min(th.radius, 4);
-        PlayerTheme.rrect(g, fx - 1, fy - 1, fw + 2, fh + 2, br + 1, field.isFocused() ? th.accent : th.trackBg);
-        PlayerTheme.rrect(g, fx, fy, fw, fh, br, th.fieldBg);
+        PlayerTheme.rrect(g, x - 1, y - 1, w + 2, h + 2, br + 1, focused ? th.accent : th.trackBg);
+        PlayerTheme.rrect(g, x, y, w, h, br, th.fieldBg);
     }
 
     private String ellipsize(String text, int maxW) {
@@ -860,8 +1162,8 @@ public class PlayerScreen extends ModScreen {
         String st = statusText();
         if (st.isEmpty()) return true;
         int rightEdge = px + pw - 12 - headerButtonsW - 8;
-        int room = Math.max(40, rightEdge - leftEnd - 10);
-        if (font.width(st) > room) return false;
+        int room = rightEdge - leftEnd - 10;
+        if (room < 20 || font.width(st) > room) return false;
         g.text(font, st, rightEdge - font.width(st), py + 9, PlayerTheme.WARN);
         return true;
     }
@@ -888,20 +1190,14 @@ public class PlayerScreen extends ModScreen {
 
     private void renderLogin(Canvas g) {
         int cx = px + pw / 2;
-        if (ctl.platform == Platform.SOUNDCLOUD) {
-            center(g, T.get("login.sc_title"), cx, py + 34, PlayerTheme.TEXT_MAIN);
-            center(g, T.get("login.sc_1"), cx, py + 50, PlayerTheme.TEXT_MID);
-            center(g, T.get("login.sc_2"), cx, py + 62, PlayerTheme.TEXT_MID);
-            center(g, T.get("login.sc_privacy"), cx, py + 198, PlayerTheme.TEXT_DIM);
-            return;
-        }
-        if (ctl.platform == Platform.SPOTIFY) {
-            center(g, T.get("login.sp_title"), cx, py + 30, PlayerTheme.TEXT_MAIN);
-            center(g, T.get("login.sp_1"), cx, py + 44, PlayerTheme.TEXT_MID);
-            center(g, "Redirect URI: http://127.0.0.1:43821/callback", cx, py + 56, PlayerTheme.TEXT_MAIN);
-            center(g, T.get("login.sp_2"), cx, py + 68, PlayerTheme.TEXT_MID);
-            center(g, T.get("login.sp_3"), cx, py + 80, PlayerTheme.TEXT_MID);
-            center(g, T.get("login.sp_privacy"), cx, py + 198, PlayerTheme.TEXT_DIM);
+        if (ctl.platform != null && ctl.platform != Platform.YANDEX) {
+            center(g, T.get(loginKey(ctl.platform, "title")), cx, py + 32, PlayerTheme.TEXT_MAIN);
+            int y = py + 46;
+            for (IntroLine l : loginIntro) {
+                g.text(font, l.text(), cx - font.width(l.text()) / 2, y, l.bright() ? PlayerTheme.TEXT_MAIN : PlayerTheme.TEXT_MID);
+                y += 11;
+            }
+            center(g, T.get(loginKey(ctl.platform, "privacy")), cx, py + ph - 16, PlayerTheme.TEXT_DIM);
             return;
         }
         if (ctl.platform != Platform.YANDEX) return;
@@ -922,7 +1218,7 @@ public class PlayerScreen extends ModScreen {
             String shown = code.userCode().toUpperCase(java.util.Locale.ROOT);
             float k = 2.5f;
             g.push(k);
-            g.text(font, shown, Math.round((cx - font.width(shown) * k / 2) / k), Math.round((py + 78) / k), th.accent);
+            g.text(font, shown, Math.round((cx - font.width(shown) * k / 2) / k), Math.round((py + 78) / k), th.accentInk);
             g.pop();
             long left = Math.max(0, (code.expiresAt() - System.currentTimeMillis()) / 1000);
             center(g, T.get("login.code_3"), cx, py + 108, PlayerTheme.TEXT_MID);
@@ -935,7 +1231,8 @@ public class PlayerScreen extends ModScreen {
     }
 
     private void renderMain(Canvas g) {
-        PlayerTheme.rrect(g, px + 8, py + 26, lw + 8, ph - 34, Math.max(0, th.radius - 2), th.panel2);
+        th.panel(g, px + 8, py + 26, lw + 8, ph - 34, PlayerTheme.P_LIST);
+        th.panel(g, rx - 8, py + 26, rw + 16, ph - 34, PlayerTheme.P_MAIN);
         drawList(g);
         center(g, (page + 1) + " / " + (maxPage() + 1), lx + lw / 2, py + ph - 24, PlayerTheme.TEXT_DIM);
         drawVolume(g);
@@ -975,8 +1272,12 @@ public class PlayerScreen extends ModScreen {
             int cx0 = rx + (coverPx - cs) / 2, cy0 = py + 32 + (coverPx - cs) / 2;
             if (wave && ctl.engine().isPlaying()) drawWaveGlow(g, rx, py + 32, coverPx, secs);
             PlayerTheme.rrect(g, cx0 + 2, cy0 + 4, cs, cs, 8, PlayerTheme.argb(0x000000, Math.round(0x55 * ae)));
-            if (art != null) {
+            if (art != null && th.coverTint() != 0) {
+                g.blit(art, cx0, cy0, cs, cs, 0, 0, CoverArt.BIG_SIZE, CoverArt.BIG_SIZE, CoverArt.BIG_SIZE, PlayerTheme.argb(th.coverTint(), Math.round(255 * ae)));
+                th.coverFrame(g, cx0, cy0, cs);
+            } else if (art != null) {
                 c.texture(art, cx0, cy0, cs, cs, CoverArt.BIG_SIZE, ae);
+                th.coverFrame(g, cx0, cy0, cs);
             } else {
                 PlayerTheme.rrect(g, cx0, cy0, cs, cs, 8, th.trackBg);
                 center(g, "♪", cx0 + cs / 2, cy0 + (cs - font.lineHeight) / 2 + 1, PlayerTheme.TEXT_DIM);
@@ -986,35 +1287,42 @@ public class PlayerScreen extends ModScreen {
 
         int availW = rx + rw - textX - (wave ? 46 : 24);
         float ts = coverPx >= 60 ? 1.5f : 1f;
-        int titleColor = PlayerTheme.argb(pc.accentText ? th.accent : PlayerTheme.TEXT_MAIN, aa);
+        int titleColor = PlayerTheme.argb(pc.accentText ? th.accentInk : PlayerTheme.TEXT_MAIN, aa);
         int midColor = PlayerTheme.argb(PlayerTheme.TEXT_MID, aa);
         int dimColor = PlayerTheme.argb(PlayerTheme.TEXT_DIM, aa);
-        boolean showBadge = wave && coverPx >= 60;
+        boolean smartPick = ctl.isRecommended(t);
+        boolean showBadge = (wave || smartPick) && coverPx >= 60;
         int blockH = Math.round(font.lineHeight * ts) + 4 + font.lineHeight + (coverPx >= 60 ? 2 + font.lineHeight : 0) + (showBadge ? 16 : 0);
         int ty = py + 32 + Math.max(0, (Math.max(coverPx, 44) - blockH) / 2);
+        // сердечко и «не нравится» — вровень с названием, а не в углу над ним
+        int titleH = Math.round(font.lineHeight * ts);
+        int iconY = Math.max(py + 28, ty + (titleH - 18) / 2);
+        if (likeBtn != null) likeBtn.move(likeBtn.x, iconY);
+        if (dislikeBtn != null) dislikeBtn.move(dislikeBtn.x, iconY);
         c.push(ts);
-        c.text(c.trim(nz(t.title()), Math.round(availW / ts)), Math.round((textX + slide) / ts), Math.round(ty / ts), titleColor, true);
+        c.text(c.trim(nz(t.title()), Math.round(availW / ts)), Math.round((textX + slide) / ts), Math.round(ty / ts), titleColor, !th.light);
         c.pop();
         int ay = ty + Math.round(font.lineHeight * ts) + 4;
         String artistText = font.plainSubstrByWidth(nz(t.artist()), availW);
         boolean yandexTrack = built == Mode.MAIN && (t.provider() == null || "yandex".equals(t.provider()));
         boolean overArtist = yandexTrack && hit(mouseX, mouseY, textX, ay, font.width(artistText), font.lineHeight);
-        g.text(font, artistText, textX + slide, ay, overArtist ? th.accent : midColor);
+        g.text(font, artistText, textX + slide, ay, overArtist ? th.accentInk : midColor);
         setRect(artistRect, yandexTrack && !artistText.isEmpty() ? textX : 0, ay, font.width(artistText), font.lineHeight);
         int nextY = ay + font.lineHeight + 2;
         setRect(albumRect, 0, 0, 0, 0);
         if (coverPx >= 60 && t.album() != null && !t.album().isBlank()) {
             String albumText = font.plainSubstrByWidth(t.album(), availW);
             boolean overAlbum = yandexTrack && hit(mouseX, mouseY, textX, nextY, font.width(albumText), font.lineHeight);
-            g.text(font, albumText, textX + slide, nextY, overAlbum ? th.accent : dimColor);
+            g.text(font, albumText, textX + slide, nextY, overAlbum ? th.accentInk : dimColor);
             if (yandexTrack) setRect(albumRect, textX, nextY, font.width(albumText), font.lineHeight);
             nextY += font.lineHeight + 2;
         }
         if (showBadge) {
-            String bl = T.get("player.wave");
-            int bw = font.width(bl) + 14;
-            Shapes.fill(g, textX + slide, nextY + 3, bw, 11, 3, PlayerTheme.argb(wavePaletteAt(secs * 0.35 * WAVE_PALETTE.length), aa));
-            g.text(font, bl, textX + slide + 7, nextY + 5, PlayerTheme.argb(0xFFFFFF, aa));
+            String bl = wave ? T.get("player.wave") : "✦ " + T.get("player.smart");
+            int bw = Math.min(availW, font.width(bl) + 14);
+            int bg = wave ? wavePaletteAt(secs * 0.35 * WAVE_PALETTE.length) : th.accentRgb;
+            Shapes.fill(g, textX + slide, nextY + 3, bw, 11, 3, PlayerTheme.argb(bg, aa));
+            g.text(font, ellipsize(bl, bw - 10), textX + slide + 7, nextY + 5, PlayerTheme.argb(wave ? 0x111111 : PlayerTheme.ON_ACCENT, aa));
         }
 
         if (pc.showLyrics && lyBottom - lyTop > 24) renderLyrics(g);
@@ -1024,7 +1332,7 @@ public class PlayerScreen extends ModScreen {
     }
 
     private void renderLyrics(Canvas g) {
-        PlayerTheme.rrect(g, rx - 4, lyTop - 4, rw + 8, lyBottom - lyTop + 8, 4, PlayerTheme.argb(th.panel2, 150));
+        th.panel(g, rx - 4, lyTop - 4, rw + 8, lyBottom - lyTop + 8, PlayerTheme.P_LYRICS);
         int midX = rx + rw / 2;
 
         if (ctl.idle) { center(g, T.get("player.press_play"), midX, (lyTop + lyBottom) / 2 - 4, PlayerTheme.TEXT_DIM); return; }
@@ -1040,25 +1348,35 @@ public class PlayerScreen extends ModScreen {
         int lh = font.lineHeight + 2;
         int viewH = lyBottom - lyTop;
 
-        double target = synced ? (cur >= 0 ? tops[cur] + wrapped.get(cur).size() * lh / 2.0 : 0) : manualPx;
+        double target = synced ? (cur >= 0 ? tops[cur] + rowsOf(cur) * lh / 2.0 : 0) : manualPx;
         scrollPx += (target - scrollPx) * (1.0 - Math.exp(-dt * 10.0));
         int origin = synced ? lyTop + viewH / 2 : lyTop + 4;
         int hovered = built == Mode.MAIN && synced ? lyricLineAt(mouseX, mouseY) : -1;
 
         for (int i = 0; i < wrapped.size(); i++) {
             int y = origin + tops[i] - (int) scrollPx;
-            int h = wrapped.get(i).size() * lh;
+            int h = rowsOf(i) * lh;
             if (y < lyTop || y + h > lyBottom) continue;
             int color;
             if (!synced) color = PlayerTheme.TEXT_MID;
-            else if (i == cur) color = th.accent;
+            else if (i == cur) color = th.accentInk;
             else {
                 float near = Math.max(0f, 1f - Math.abs(i - cur) / 4f);
                 color = 0xFF000000 | PlayerTheme.mix(PlayerTheme.TEXT_DIM, PlayerTheme.TEXT_MID, near);
             }
             if (i == hovered && i != cur) color = 0xFF000000 | PlayerTheme.mix(PlayerTheme.TEXT_MID, PlayerTheme.TEXT_MAIN, 0.85f);
-            for (int k = 0; k < wrapped.get(i).size(); k++)
-                g.text(font, wrapped.get(i).get(k), rx + 4, y + k * lh, color);
+            List<FormattedCharSequence> rows = i == cur && wrappedColored.get(i) != null
+                    && wrappedColored.get(i).size() == wrapped.get(i).size() ? wrappedColored.get(i) : wrapped.get(i);
+            int singer = duet ? src.get(i).singer() : LyricLine.MAIN;
+            for (int k = 0; k < rows.size(); k++)
+                g.text(font, rows.get(k), alignX(rows.get(k), singer), y + k * lh, color);
+            List<FormattedCharSequence> bg = wrappedBg.get(i);
+            if (bg != null) {
+                // бэк-вокал тише основной строки: приглушённый цвет той же строки
+                int bc = 0xFF000000 | PlayerTheme.mix(color & 0xFFFFFF, PlayerTheme.TEXT_DIM & 0xFFFFFF, i == cur ? 0.45f : 0.6f);
+                int by = y + rows.size() * lh;
+                for (int k = 0; k < bg.size(); k++) g.text(font, bg.get(k), alignX(bg.get(k), singer), by + k * lh, bc);
+            }
         }
     }
 
@@ -1097,22 +1415,32 @@ public class PlayerScreen extends ModScreen {
     private void drawVolume(Canvas g) {
         int bh = 4;
         int barY = cy - bh / 2;
-        PlayerTheme.rrect(g, volBarX, barY, VOL_BAR_W, bh, 2, th.trackBg);
-        int fill = Math.round(VOL_BAR_W * ctl.volume);
+        PlayerTheme.rrect(g, volBarX, barY, volBarW, bh, 2, th.trackBg);
+        int fill = Math.round(volBarW * ctl.volume);
         if (fill > 0) PlayerTheme.rrect(g, volBarX, barY, Math.max(bh, fill), bh, 2, th.accent);
-        PlayerTheme.circle(g, Math.max(volBarX + 3, Math.min(volBarX + VOL_BAR_W - 3, volBarX + fill)), cy, 4, PlayerTheme.TEXT_MAIN);
-        g.text(font, Math.round(ctl.volume * 100) + "%", volBarX + VOL_BAR_W + 6, cy - font.lineHeight / 2 + 1, PlayerTheme.TEXT_DIM);
+        PlayerTheme.circle(g, Math.max(volBarX + 3, Math.min(volBarX + volBarW - 3, volBarX + fill)), cy, 4, PlayerTheme.TEXT_MAIN);
+        g.text(font, Math.round(ctl.volume * 100) + "%", volBarX + volBarW + 6, cy - font.lineHeight / 2 + 1, PlayerTheme.TEXT_DIM);
     }
 
     private void drawList(Canvas g) {
         List<?> res = items();
         Page pg = ctl.page();
-        if (pg != null) {
-            String title = font.plainSubstrByWidth(pg.source().isMine() ? T.get("entity.mine") : pg.source().title(), lw - 54 - (pg.tracks().isEmpty() ? 0 : 74) - 12);
+        boolean picking = picking();
+        if (picking) {
+            LocalPlaylists.Info into = LocalPlaylists.get(pickFor);
+            if (into != null) g.text(font, ellipsize(T.get("pl.into", into.name(), into.tracks().size()), lw - 4), lx + 2, pageHeaderY + 22, PlayerTheme.TEXT_MID);
+        }
+        if (pg != null && nameBox == null) {
+            String title = font.plainSubstrByWidth(pg.source().isMine() ? T.get("entity.mine") : pg.source().title(), lw - 54 - (pg.tracks().isEmpty() ? 0 : 74) - (savable(pg) ? 20 : 0) - 12);
             g.text(font, title, lx + 60, pageHeaderY + 5, PlayerTheme.TEXT_MAIN);
         }
         if (res.isEmpty()) {
             boolean local = ctl.platform == Platform.LOCAL;
+            if (localPlaylist() != null) {
+                center(g, T.get("pl.empty"), lx + lw / 2, listTop + 14, PlayerTheme.TEXT_DIM);
+                center(g, ellipsize(T.get("pl.empty_hint"), lw), lx + lw / 2, listTop + 28, PlayerTheme.TEXT_DIM);
+                return;
+            }
             center(g, T.get(historyMode ? "player.history_empty" : queueMode ? "player.queue_empty" : ctl.waveLoading || ctl.stationsLoading ? "player.wave_loading" : local ? "player.no_files" : "player.tracks_here"), lx + lw / 2, listTop + 14, PlayerTheme.TEXT_DIM);
             if (queueMode) center(g, T.get("player.queue_hint"), lx + lw / 2, listTop + 28, PlayerTheme.TEXT_DIM);
             else if (local) center(g, T.get("player.drop_short"), lx + lw / 2, listTop + 28, PlayerTheme.TEXT_DIM);
@@ -1121,7 +1449,8 @@ public class PlayerScreen extends ModScreen {
         page = Math.max(0, Math.min(page, maxPage()));
         Track cur = ctl.current;
         String curId = cur == null ? null : cur.id();
-        int textW = lw - 18 - ACT_W * 2;
+        boolean removable = localRows();
+        int textW = lw - 18 - ACT_W * (removable ? 3 : 2) - (removable ? 2 : 0);
         for (int i = 0; i < rows; i++) {
             int idx = page * rows + i;
             if (idx >= res.size()) break;
@@ -1143,20 +1472,32 @@ public class PlayerScreen extends ModScreen {
             }
             int tx = isCur ? lx + 16 : lx + 8, tw = isCur ? textW - 8 : textW;
             g.text(font, font.plainSubstrByWidth(nz(t.title()), tw), tx, y + 3,
-                    isCur ? th.accent : PlayerTheme.TEXT_MAIN);
+                    isCur ? th.accentInk : PlayerTheme.TEXT_MAIN);
             g.text(font, font.plainSubstrByWidth(nz(t.artist()), tw), tx, y + 3 + font.lineHeight,
                     PlayerTheme.TEXT_DIM);
+            if (picking) {
+                boolean in = picked(t);
+                PlayerTheme.rrect(g, lx + lw - ACT_W, y + 3, ACT_W - 2, ROW_H - 8, 3, in ? th.accent : th.trackBg);
+                center(g, in ? "✔" : "+", lx + lw - ACT_W / 2 - 1, y + (ROW_H - 2 - font.lineHeight) / 2 + 1, in ? PlayerTheme.ON_ACCENT : PlayerTheme.TEXT_MID);
+                continue;
+            }
             if (!hov && !isCur && ctl.provider(t).isCached(t.id()))
                 PlayerTheme.circle(g, lx + lw - ACT_W - 4, y + (ROW_H - 2) / 2, 2, PlayerTheme.argb(th.accentRgb, 150));
             if (hov || isCur) {
-                String a1 = queueMode ? "^" : "+", a2 = queueMode ? "x" : ">";
+                String a1 = queueMode || localPlaylist() != null ? "^" : "+", a2 = queueMode ? "x" : ">";
                 int ax1 = lx + lw - ACT_W * 2 - 2, ax2 = lx + lw - ACT_W;
                 boolean h1 = mouseX >= ax1 && mouseX < ax1 + ACT_W && mouseY >= y && mouseY < y + ROW_H - 2;
                 boolean h2 = mouseX >= ax2 && mouseX < ax2 + ACT_W && mouseY >= y && mouseY < y + ROW_H - 2;
                 PlayerTheme.rrect(g, ax1 + 1, y + 3, ACT_W - 2, ROW_H - 8, 3, h1 ? th.accent : th.trackBg);
                 PlayerTheme.rrect(g, ax2 + 1, y + 3, ACT_W - 2, ROW_H - 8, 3, h2 ? th.accent : th.trackBg);
-                center(g, a1, ax1 + ACT_W / 2, y + (ROW_H - 2 - font.lineHeight) / 2 + 1, PlayerTheme.TEXT_MAIN);
-                center(g, a2, ax2 + ACT_W / 2, y + (ROW_H - 2 - font.lineHeight) / 2 + 1, PlayerTheme.TEXT_MAIN);
+                center(g, a1, ax1 + ACT_W / 2, y + (ROW_H - 2 - font.lineHeight) / 2 + 1, h1 ? PlayerTheme.ON_ACCENT : PlayerTheme.TEXT_MAIN);
+                center(g, a2, ax2 + ACT_W / 2, y + (ROW_H - 2 - font.lineHeight) / 2 + 1, h2 ? PlayerTheme.ON_ACCENT : PlayerTheme.TEXT_MAIN);
+                if (removable) {
+                    int ax0 = lx + lw - ACT_W * 3 - 4;
+                    boolean h0 = mouseX >= ax0 && mouseX < ax0 + ACT_W && mouseY >= y && mouseY < y + ROW_H - 2;
+                    PlayerTheme.rrect(g, ax0 + 1, y + 3, ACT_W - 2, ROW_H - 8, 3, h0 ? 0xFFD04848 : th.trackBg);
+                    center(g, "×", ax0 + ACT_W / 2, y + (ROW_H - 2 - font.lineHeight) / 2 + 1, h0 ? 0xFFFFFFFF : PlayerTheme.TEXT_MAIN);
+                }
             }
         }
     }
@@ -1166,15 +1507,16 @@ public class PlayerScreen extends ModScreen {
         int size = ROW_H - 6;
         boolean artist = e.kind() == MusicEntity.Kind.ARTIST;
         boolean playing = e.kind() == MusicEntity.Kind.STATION && ctl.waveActive && e.id().equals(ctl.waveSeed);
-        int box = e.isMine() || playing ? th.accent : PlayerTheme.argb(th.accentRgb, hov ? 160 : 110);
+        int box = e.isMine() || e.isNew() || playing ? th.accent : PlayerTheme.argb(th.accentRgb, hov ? 160 : 110);
         if (artist) PlayerTheme.circle(g, lx + 4 + size / 2, y + 2 + size / 2, size / 2, box);
         else PlayerTheme.rrect(g, lx + 4, y + 2, size, size, 4, box);
-        String letter = e.isMine() ? "★" : e.title().isEmpty() ? "?" : e.title().substring(0, 1).toUpperCase();
-        g.text(font, letter, lx + 4 + (size - font.width(letter)) / 2, y + 2 + (size - font.lineHeight) / 2 + 1, PlayerTheme.TEXT_MAIN);
+        String letter = e.isMine() ? "★" : e.isNew() ? "+" : e.title().isEmpty() ? "?" : e.title().substring(0, 1).toUpperCase();
+        g.text(font, letter, lx + 4 + (size - font.width(letter)) / 2, y + 2 + (size - font.lineHeight) / 2 + 1,
+                e.isMine() || e.isNew() || playing ? PlayerTheme.ON_ACCENT : th.onTint(hov ? 160 : 110));
         int tx = lx + size + 10, tw = lw - size - 16;
-        String title = e.isMine() ? T.get("entity.mine") : e.title();
-        String sub = e.isMine() ? T.get("entity.mine_sub") : e.subtitle();
-        g.text(font, font.plainSubstrByWidth(title, tw), tx, y + 3, hov ? th.accent : PlayerTheme.TEXT_MAIN);
+        String title = e.isMine() ? T.get("entity.mine") : e.isNew() ? T.get("pl.new") : e.title();
+        String sub = e.isMine() ? T.get("entity.mine_sub") : e.isNew() ? T.get("pl.new_sub") : e.subtitle();
+        g.text(font, font.plainSubstrByWidth(title, tw), tx, y + 3, hov ? th.accentInk : PlayerTheme.TEXT_MAIN);
         g.text(font, font.plainSubstrByWidth(sub, tw), tx, y + 3 + font.lineHeight, PlayerTheme.TEXT_DIM);
     }
 
@@ -1194,34 +1536,52 @@ public class PlayerScreen extends ModScreen {
             case PRIMARY -> {
                 int bg = !enabled ? th.trackBg : blend(th.accent, th.accentHover, b.glow);
                 Shapes.shadow(g, b.x, b.y, b.w, b.h, br, 1, 0xFF000000 | PlayerTheme.mix(enabled ? th.accentRgb : 0x24242A, 0x000000, 0.45f));
-                PlayerTheme.rrect(g, b.x, b.y, b.w, b.h, br, bg);
-                center(g, b.label, cxB, b.y + (b.h - font.lineHeight) / 2 + 1, PlayerTheme.TEXT_MAIN);
+                PlayerTheme.button(g, b.x, b.y, b.w, b.h, br, bg, enabled, b.glow);
+                center(g, ellipsize(b.label, b.w - 8), cxB, b.y + (b.h - font.lineHeight) / 2 + 1, enabled ? PlayerTheme.ON_ACCENT : PlayerTheme.TEXT_DIM);
             }
             case GHOST -> {
-                PlayerTheme.rrect(g, b.x, b.y, b.w, b.h, br, blend(th.trackBg, th.hover, b.glow));
+                PlayerTheme.button(g, b.x, b.y, b.w, b.h, br, blend(th.trackBg, th.hover, b.glow), false, b.glow);
                 int fg = !enabled ? PlayerTheme.TEXT_DIM : blend(PlayerTheme.TEXT_MID, PlayerTheme.TEXT_MAIN, b.glow);
-                if (b.on.getAsBoolean()) fg = th.accent;
-                String label = b.label;
+                if (b.on.getAsBoolean()) fg = th.accentInk;
+                fg = th.headText(b.y, fg, b.glow);
+                String label = b.text != null ? b.text.get() : b.label;
                 switch (b.icon) {
-                    case SHUFFLE -> { label = T.get("player.shuffle"); if (ctl.shuffle) fg = th.accent; }
-                    case REPEAT -> { label = T.get("player.repeat", T.get("repeat." + ctl.repeat.name().toLowerCase())); if (ctl.repeat != PlayerController.Repeat.OFF) fg = th.accent; }
-                    case QUEUE -> { label = T.get("player.queue") + " " + ctl.queueSnapshot().size(); if (queueMode) fg = th.accent; }
+                    case SHUFFLE -> {
+                        label = ctl.smartActive() ? "✦ " + T.get("player.smart") : T.get("player.shuffle");
+                        if (ctl.shuffle) fg = th.accentInk;
+                    }
+                    case REPEAT -> { label = T.get("player.repeat", T.get("repeat." + ctl.repeat.name().toLowerCase())); if (ctl.repeat != PlayerController.Repeat.OFF) fg = th.accentInk; }
+                    case QUEUE -> { label = (compactRow ? "" : T.get("player.queue") + " ") + ctl.queueSnapshot().size(); if (queueMode) fg = th.accentInk; }
                     default -> { }
                 }
-                if (b.icon == Icon.SHARE) {
+                if (b.icon == Icon.QUEUE && compactRow) {
+                    // значок списка (три полоски) и число треков
+                    String n = label;
+                    int gw = 7 + 4 + font.width(n), gx = cxB - gw / 2;
+                    for (int i = 0; i < 3; i++) g.fill(gx, cyB - 3 + i * 3, gx + 7, cyB - 2 + i * 3, fg);
+                    g.text(font, n, gx + 11, b.y + (b.h - font.lineHeight) / 2 + 1, fg);
+                } else if (b.icon == Icon.HISTORY) {
+                    // часы: кольцо и две стрелки
+                    Shapes.ring(g, cxB - 4, cyB - 4, 9, 9, 3, fg);
+                    g.fill(cxB, cyB - 2, cxB + 1, cyB + 1, fg);
+                    g.fill(cxB + 1, cyB, cxB + 3, cyB + 1, fg);
+                } else if (b.icon == Icon.SHARE) {
                     String sl = shareLabel();
                     int gx = cxB - (8 + 5 + font.width(sl)) / 2;
                     ShareHud.headphones(g, gx, cyB - 4, 1, th.accent);
                     g.text(font, sl, gx + 13, b.y + (b.h - font.lineHeight) / 2 + 1, fg);
                 } else if (b.icon == Icon.HEART) {
-                    int tw = font.width(b.label);
-                    int gx = cxB - (PlayerTheme.HEART_W + 6 + tw) / 2;
-                    PlayerTheme.iconHeart(g, gx, cyB - PlayerTheme.HEART_H / 2, th.accent);
-                    g.text(font, b.label, gx + PlayerTheme.HEART_W + 6, b.y + (b.h - font.lineHeight) / 2 + 1, fg);
+                    // сердечко и подпись всегда внутри кнопки: подпись укорачивается, а если места нет совсем — одно сердечко
+                    int room = b.w - 10 - PlayerTheme.HEART_W - 5;
+                    String text = room >= font.width("…") + 6 ? ellipsize(b.label, room) : "";
+                    int tw = text.isEmpty() ? 0 : font.width(text);
+                    int gx = cxB - (PlayerTheme.HEART_W + (tw > 0 ? 5 + tw : 0)) / 2;
+                    PlayerTheme.iconHeart(g, gx, cyB - 4, th.accent);
+                    if (tw > 0) g.text(font, text, gx + PlayerTheme.HEART_W + 5, b.y + (b.h - font.lineHeight) / 2 + 1, fg);
                 } else if (b.icon == Icon.LEFT || b.icon == Icon.RIGHT) {
                     PlayerTheme.tri(g, cxB - 2, cyB, 5, 9, b.icon == Icon.RIGHT, fg);
                 } else {
-                    center(g, label, cxB, b.y + (b.h - font.lineHeight) / 2 + 1, fg);
+                    center(g, ellipsize(label, b.w - 6), cxB, b.y + (b.h - font.lineHeight) / 2 + 1, fg);
                 }
             }
             case CIRCLE, CIRCLE_BIG -> {
@@ -1230,7 +1590,7 @@ public class PlayerScreen extends ModScreen {
                 int bg = big ? (!enabled ? th.trackBg : blend(th.accent, th.accentHover, b.glow)) : blend(th.trackBg, th.hover, b.glow);
                 if (big) Shapes.shadow(g, cxB - r, cyB - r, r * 2, r * 2, 3, 2, 0xFF000000 | PlayerTheme.mix(th.accentRgb, 0x000000, 0.45f));
                 PlayerTheme.circle(g, cxB, cyB, r, bg);
-                int fg = big || hov ? PlayerTheme.TEXT_MAIN : (enabled ? PlayerTheme.TEXT_MID : PlayerTheme.TEXT_DIM);
+                int fg = big ? (enabled ? PlayerTheme.ON_ACCENT : PlayerTheme.TEXT_DIM) : hov ? PlayerTheme.TEXT_MAIN : (enabled ? PlayerTheme.TEXT_MID : PlayerTheme.TEXT_DIM);
                 drawIcon(g, b.icon, cxB, cyB, fg);
             }
             default -> { }
@@ -1239,9 +1599,9 @@ public class PlayerScreen extends ModScreen {
 
     private void drawChip(Canvas g, Btn b) {
         b.glow = smooth(b.glow, b.contains(mouseX, mouseY));
-        PlayerTheme.rrect(g, b.x, b.y, b.w, b.h, Math.min(th.radius + 1, b.h / 2), blend(th.trackBg, th.hover, b.glow));
+        PlayerTheme.button(g, b.x, b.y, b.w, b.h, Math.min(th.radius + 1, b.h / 2), blend(th.trackBg, th.hover, b.glow), false, b.glow);
         PlatformIcons.draw(g, b.plat, b.x + 3, b.y + 2, 12);
-        g.text(font, b.label, b.x + 19, b.y + (b.h - font.lineHeight) / 2 + 1, blend(PlayerTheme.TEXT_MID, PlayerTheme.TEXT_MAIN, b.glow));
+        g.text(font, b.label, b.x + 19, b.y + (b.h - font.lineHeight) / 2 + 1, th.headText(b.y, blend(PlayerTheme.TEXT_MID, PlayerTheme.TEXT_MAIN, b.glow), b.glow));
     }
 
     private float cardEnter(int order) {
@@ -1267,7 +1627,7 @@ public class PlayerScreen extends ModScreen {
         else if (b.glow > 0.03f) PlayerTheme.rrect(g, b.x - 1, y - 1, b.w + 2, b.h + 2, br + 1, PlayerTheme.argb(th.accentRgb, Math.round(120 * b.glow)));
         PlayerTheme.rrect(g, b.x, y, b.w, b.h, br, fade(blend(th.trackBg, th.hover, b.glow), enter));
 
-        int size = 30, ix = b.x + 11;
+        int size = Math.max(12, Math.min(30, b.h - 8)), ix = b.x + Math.max(6, (b.h - size) / 2 + 2);
         PlatformIcons.draw(g, pl, ix, y + (b.h - size) / 2, size);
 
         int tx = ix + size + 11, tw = b.w - (tx - b.x) - 20;
@@ -1302,7 +1662,8 @@ public class PlayerScreen extends ModScreen {
                 if (ctl.engine().isPlaying()) PlayerTheme.iconPause(g, cx, cy, 11, color);
                 else PlayerTheme.iconPlay(g, cx, cy, 12, color);
             }
-            case LIKE -> PlayerTheme.iconHeart(g, cx - PlayerTheme.HEART_W / 2, cy - PlayerTheme.HEART_H / 2,
+            // сердечко 8×7 в кругу 18×18: по горизонтали ровно по центру, по вертикали чуть выше — у сердца тонкий низ
+            case LIKE -> PlayerTheme.iconHeart(g, cx - PlayerTheme.HEART_W / 2, cy - 4,
                     ctl.isLiked(ctl.current) ? th.accent : color);
             case DISLIKE -> {
                 for (int i = 0; i < 6; i++) {
@@ -1339,6 +1700,8 @@ public class PlayerScreen extends ModScreen {
         int fillRgb = PlayerTheme.mix(waveRgb, 0x111115, hov ? 0.25f : 0.38f);
         Shapes.shadow(g, b.x, b.y, b.w, b.h, r, 1, 0xFF000000 | PlayerTheme.mix(fillRgb, 0x000000, 0.45f));
         Shapes.fill(g, b.x, b.y, b.w, b.h, r, 0xFF000000 | fillRgb);
+        // переливающейся волне цвет текста не меняем: мигал бы вместе с ней
+        int fg = wc.waveCustom ? PlayerTheme.on(fillRgb) : 0xFFFFFFFF;
         if (on) Shapes.ring(g, b.x, b.y, b.w, b.h, r, PlayerTheme.argb(0xFFFFFF, 60));
 
         boolean playing = on && ctl.engine().isPlaying();
@@ -1346,7 +1709,7 @@ public class PlayerScreen extends ModScreen {
         for (int i = 0; i < 4; i++) {
             double k = playing ? 0.5 + 0.5 * Math.sin(secs * (5.0 + i * 1.7) + i * 1.3) : 0.25;
             int bh = 3 + (int) Math.round(k * (b.h - 12));
-            g.fill(bx + i * 3, base - bh, bx + i * 3 + 2, base, 0xFFFFFFFF);
+            g.fill(bx + i * 3, base - bh, bx + i * 3 + 2, base, fg);
         }
 
         String label;
@@ -1356,8 +1719,7 @@ public class PlayerScreen extends ModScreen {
         } else label = T.get(on && ctl.waveView ? "player.wave_stop" : "player.wave");
         int tx = b.x + b.w / 2 + 6;
         int ty = b.y + (b.h - font.lineHeight) / 2 + 1;
-        g.text(font, label, tx - font.width(label) / 2 + 1, ty + 1, 0x66000000);
-        g.text(font, label, tx - font.width(label) / 2, ty, 0xFFFFFFFF);
+        g.text(font, label, tx - font.width(label) / 2, ty, fg);
     }
 
     private void drawWaveGlow(Canvas g, int x, int y, int size, double secs) {
@@ -1381,17 +1743,40 @@ public class PlayerScreen extends ModScreen {
         if (src == wrappedFor && w == wrapW && wrapStamp == LyricFonts.stamp()) return;
         wrapStamp = LyricFonts.stamp();
         wrapped = new ArrayList<>();
+        wrappedColored = new ArrayList<>();
+        wrappedBg = new ArrayList<>();
+        duet = LyricLine.isDuet(src);
         tops = new int[src.size()];
         int y = 0, lh = font.lineHeight + 2;
         for (int i = 0; i < src.size(); i++) {
             List<FormattedCharSequence> l = new ArrayList<>(font.split(LyricFonts.component(src.get(i).text()), w));
             if (l.isEmpty()) l.add(FormattedCharSequence.EMPTY);
             wrapped.add(l);
+            wrappedColored.add(src.get(i).hasColors() ? font.split(colored(src.get(i)), w) : null);
+            LyricLine bgl = src.get(i).bg();
+            wrappedBg.add(src.get(i).hasBg()
+                    ? font.split(LyricFonts.component(bgl.text()).copy().withStyle(net.minecraft.ChatFormatting.ITALIC), w) : null);
             tops[i] = y;
-            y += l.size() * lh + 8;
+            y += rowsOf(i) * lh + 8;
         }
         totalH = y; wrappedFor = src; wrapW = w;
         manualPx = 0; scrollPx = 0;
+    }
+
+    /** Строка из слов со своими цветами; непокрашенные слова берут цвет, которым рисуется строка. */
+    private static Component colored(LyricLine line) {
+        net.minecraft.network.chat.MutableComponent root = Component.empty();
+        List<LyricLine.Word> ws = line.words();
+        for (int i = 0; i < ws.size(); i++) {
+            LyricLine.Word w = ws.get(i);
+            net.minecraft.network.chat.MutableComponent part = LyricFonts.component(w.text() + (i + 1 < ws.size() ? " " : "")).copy();
+            if (w.color() >= 0) {
+                int rgb = w.color();
+                part = part.withStyle(st -> st.withColor(rgb));
+            }
+            root.append(part);
+        }
+        return root;
     }
 
     private void center(Canvas g, String s, int cx, int y, int color) {
@@ -1420,13 +1805,19 @@ public class PlayerScreen extends ModScreen {
         own.visible = () -> ctl.current != null && !TrackLyrics.hasCustom(ctl.current);
         Btn drop = btn(Kind.GHOST, rx + rw - w, y, w, 12, remove, Icon.NONE, mx -> ctl.removeCustomLyrics());
         drop.visible = () -> TrackLyrics.hasCustom(ctl.current);
+        String edit = T.get("player.lyrics_edit");
+        int ew = font.width(edit) + 14;
+        if (rx + rw - w - 4 - ew < shiftLabelX + shiftLabelW + 40) { edit = "✎"; ew = 16; }
+        Btn editor = btn(Kind.GHOST, rx + rw - w - 4 - ew, y, ew, 12, edit, Icon.NONE,
+                mx -> { if (ctl.current != null) Game.open(new LyricsEditorScreen(this, ctl.current, ctl.lyrics)); });
+        editor.visible = () -> ctl.current != null && !ctl.lyrics.isEmpty();
     }
 
     private void drawShiftLabel(Canvas g) {
         int ms = TrackLyrics.shiftMs(ctl.current);
         String v = (ms > 0 ? "+" : "") + String.format(java.util.Locale.ROOT, "%.1f", ms / 1000f);
         String s = T.get("player.shift", v);
-        g.text(font, s, shiftLabelX + (shiftLabelW - font.width(s)) / 2, shiftRowY + 2, ms == 0 ? PlayerTheme.TEXT_DIM : th.accent);
+        g.text(font, s, shiftLabelX + (shiftLabelW - font.width(s)) / 2, shiftRowY + 2, ms == 0 ? PlayerTheme.TEXT_DIM : th.accentInk);
     }
 
     private static String fmt(long ms) {
@@ -1435,10 +1826,17 @@ public class PlayerScreen extends ModScreen {
     }
 
     public void onFilesDrop(List<Path> files) {
+        // картинка — новый фон окон и виджетов
+        if (!files.isEmpty() && files.stream().allMatch(CustomBg::isImage)) {
+            CustomBg.importFile(files.get(0));
+            return;
+        }
         if (!files.isEmpty() && ctl.current != null && files.stream().allMatch(TrackLyrics::isLyricsFile)) {
             ctl.importLyrics(files.get(0));
             return;
         }
+        String into = picking() ? pickFor : localPlaylist() != null ? localPlaylist().source().id() : null;
+        if (into != null && built == Mode.MAIN) { ctl.addFilesToPlaylist(files, into); return; }
         if (!ctl.addLocalPaths(files)) return;
         pickerOpen = false;
         addAccountMode = false;

@@ -2,9 +2,13 @@ package dev.musicplayer.provider;
 
 import dev.musicplayer.util.T;
 import dev.musicplayer.model.LyricLine;
+import dev.musicplayer.model.MusicEntity;
+import dev.musicplayer.model.Page;
 import dev.musicplayer.model.Platform;
+import dev.musicplayer.model.SearchAll;
 import dev.musicplayer.model.Track;
 
+import java.io.IOException;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -54,4 +58,21 @@ public interface MusicProvider {
     default boolean isCached(String trackId) { return false; }
     default int loadPercent(String trackId) { return -1; }
     default void setPrefetch(String current, List<Track> upcoming, Set<String> keep) { }
+
+    /** Какие вкладки, кроме треков, есть у поиска этой площадки. Пусто — только треки. */
+    default Set<MusicEntity.Kind> searchKinds() { return Set.of(); }
+
+    /** Поиск по всем вкладкам из {@link #searchKinds()}. */
+    default CompletableFuture<SearchAll> browseSearch(String query) { return search(query).thenApply(SearchAll::ofTracks); }
+
+    /** Страница артиста, альбома или плейлиста ({@link MusicEntity#MINE} — «Мои плейлисты»). */
+    default CompletableFuture<Page> open(MusicEntity e) {
+        return CompletableFuture.failedFuture(new IOException(T.get("err.cannot_open")));
+    }
+
+    /** Есть ли строка «Мои плейлисты» во вкладке плейлистов. */
+    default boolean hasMyPlaylists() { return false; }
+
+    /** Пояснение после запуска трека (например, «играет 30-секундный отрывок»), пусто — ничего. */
+    default String playNote(Track t) { return ""; }
 }

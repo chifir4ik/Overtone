@@ -40,6 +40,7 @@ public final class OvertoneFabric implements ClientModInitializer {
         for (KeyMapping km : Hotkeys.mappings()) KeyBindingHelper.registerKeyBinding(km);
 
         HudRenderCallback.EVENT.register((graphics, tick) -> hud(new CanvasImpl(graphics)));
+        dev.musicplayer.hud.HudLayers.mixinFallback = false;   // этот колбэк зовётся и под F1
         WorldRenderEvents.AFTER_TRANSLUCENT.register(ctx -> WorldLyricsRenderer.render(ctx.matrixStack(), new WorldTextImpl()));
 
         ScreenEvents.AFTER_INIT.register((client, screen, w, h) -> {

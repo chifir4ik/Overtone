@@ -14,7 +14,7 @@ import java.util.concurrent.CompletableFuture;
 
 /**
  * Находит, чем у слушателя сыграть трек раздающего. Если та же площадка доступна — тот же трек; иначе ищем его
- * по названию там, где слушатель может играть (свой Яндекс или SoundCloud, которому аккаунт не нужен).
+ * по названию там, где слушатель может играть (свой Яндекс, а без аккаунта — YouTube Music и SoundCloud).
  */
 final class ShareResolver {
     private ShareResolver() {}
@@ -33,6 +33,7 @@ final class ShareResolver {
         }
         List<MusicProvider> where = new ArrayList<>();
         if (ctl.yandex.isLoggedIn()) where.add(ctl.yandex);
+        where.add(ctl.youtube);          // каталог больше, чем у SoundCloud, и аккаунт не нужен
         where.add(ctl.soundcloud);
         return search(s, where, 0);
     }

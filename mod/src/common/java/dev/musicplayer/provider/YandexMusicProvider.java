@@ -43,7 +43,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * Яндекс Музыка через НЕОФИЦИАЛЬНЫЙ API (api.music.yandex.net) — официального публичного API у сервиса нет.
  * Вход: по коду на ya.ru/device или, по-старому, ссылкой с токеном из адресной строки после входа на oauth.yandex.ru.
  */
-public final class YandexMusicProvider implements MusicProvider {
+public final class YandexMusicProvider implements MusicProvider, ReserveSource {
     public static final String OAUTH_URL =
             "https://oauth.yandex.ru/authorize?response_type=token&client_id=" + YandexMusicProvider.CLIENT_ID;
     private static final int MAX_TRACK_BYTES = 120 * 1024 * 1024;
@@ -79,6 +79,12 @@ public final class YandexMusicProvider implements MusicProvider {
 
     @Override public boolean supportsLikes() { return true; }
 
+    @Override public java.util.Set<MusicEntity.Kind> searchKinds() {
+        return java.util.Set.of(MusicEntity.Kind.ARTIST, MusicEntity.Kind.ALBUM, MusicEntity.Kind.PLAYLIST, MusicEntity.Kind.STATION);
+    }
+
+    @Override public boolean hasMyPlaylists() { return true; }
+
     @Override public boolean isLiked(String trackId) { return trackId != null && likedIds.contains(trackId); }
 
     private void readAccount(JsonObject result) {
@@ -88,6 +94,36 @@ public final class YandexMusicProvider implements MusicProvider {
         if (n.isEmpty()) n = str(acc, "fullName");
         if (n.isEmpty()) n = str(acc, "login");
         accountName = n;
+        JsonObject plus = result.has("plus") && result.get("plus").isJsonObject() ? result.getAsJsonObject("plus") : null;
+        if (plus != null && plus.has("hasPlus")) onPlus(plus.get("hasPlus").getAsBoolean());
+    }
+
+    /** Треки, которые Яндекс отдал 30-секундным превью (нет Плюса): такие не кэшируем. */
+    private final Set<String> previews = ConcurrentHashMap.newKeySet();
+
+    /**
+     * Без Плюса Яндекс отдаёт превью, и раньше они оседали в кэше: купил Плюс, а трек всё равно играет 30 секунд
+     * из кэша. Помним, что кэш собирался без Плюса, и при появлении Плюса чистим его один раз.
+     */
+    private void onPlus(boolean has) {
+        java.nio.file.Path dir = dev.musicplayer.Env.configDir();
+        java.nio.file.Path noPlus = dir.resolve("overtone-yandex-noplus"), ok = dir.resolve("overtone-yandex-cache-ok");
+        try {
+            if (!has) {
+                if (!java.nio.file.Files.exists(noPlus)) java.nio.file.Files.writeString(noPlus, "");
+                return;
+            }
+            previews.clear();
+            // старые версии мода кэшировали превью без отметки — после обновления чистим один раз
+            if (java.nio.file.Files.exists(noPlus) || !java.nio.file.Files.exists(ok)) {
+                dev.musicplayer.MusicPlayerMod.LOGGER.info("Yandex Plus is active: dropping audio cache that may hold 30-second previews");
+                cache.clear();
+                java.nio.file.Files.deleteIfExists(noPlus);
+                java.nio.file.Files.writeString(ok, "");
+            }
+        } catch (Exception e) {
+            dev.musicplayer.MusicPlayerMod.LOGGER.warn("Yandex Plus cache check failed", e);
+        }
     }
 
     private void refreshLikes() {
@@ -715,11 +751,13 @@ public final class YandexMusicProvider implements MusicProvider {
             try {
                 byte[] data = audio(t.id()).join();
                 dev.musicplayer.MusicPlayerMod.LOGGER.info("Track {}: {} bytes ready", t.id(), data.length);
-                if (generation.get() != my) return null;
-                player.play(data, 0, () -> {
-                    Runnable r = finished;
-                    if (generation.get() == my && r != null) r.run();
-                });
+                synchronized (this) {
+                    if (generation.get() != my) return null;
+                    player.play(data, 0, () -> {
+                        Runnable r = finished;
+                        if (generation.get() == my && r != null) r.run();
+                    });
+                }
                 return null;
             } finally {
                 if (generation.get() == my) { playLoading = false; wakePrefetch(); }
@@ -735,8 +773,8 @@ public final class YandexMusicProvider implements MusicProvider {
         if (existing != null) return existing;
         EXEC.execute(() -> {
             try {
-                byte[] data = downloadResumable(id);
-                cache.put(id, data);
+                byte[] data = downloadResumable(id, () -> cancelled(id));
+                if (!previews.contains(id)) cache.put(id, data);
                 failures.remove(id);
                 f.complete(data);
             } catch (Throwable e) {
@@ -749,13 +787,27 @@ public final class YandexMusicProvider implements MusicProvider {
         return f;
     }
 
+    /** Копия трека для другой площадки: играет не Яндекс, поэтому свои «играет» и «наперёд» не спрашиваем. */
+    @Override public byte[] reserveAudio(Track t, java.util.function.BooleanSupplier cancelled) throws Exception {
+        byte[] hit = cache.get(t.id());
+        if (hit != null) return hit;
+        try {
+            byte[] data = downloadResumable(t.id(), cancelled);
+            if (previews.contains(t.id())) throw new IOException("30-second preview");   // без Плюса целиком не отдают
+            return data;
+        } finally {
+            progress.remove(t.id());
+            partial.remove(t.id());
+        }
+    }
+
     private boolean cancelled(String id) { return !id.equals(currentId) && !desired.contains(id); }
 
     /**
      * Скачивание, устойчивое к плохому интернету: потоково, с докачкой с места обрыва (Range), повтором при ошибках
      * и сторожем, который обрывает «зависшее» соединение, если 20 секунд не приходит ни байта.
      */
-    private byte[] downloadResumable(String id) throws Exception {
+    private byte[] downloadResumable(String id, java.util.function.BooleanSupplier cancelled) throws Exception {
         java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
         byte[] prev = partial.remove(id);
         if (prev != null) out.write(prev);
@@ -763,7 +815,7 @@ public final class YandexMusicProvider implements MusicProvider {
         progress.put(id, prog);
         int stalls = 0;
         while (true) {
-            if (cancelled(id)) { partial.put(id, out.toByteArray()); throw new java.util.concurrent.CancellationException("cancelled"); }
+            if (cancelled.getAsBoolean()) { partial.put(id, out.toByteArray()); throw new java.util.concurrent.CancellationException("cancelled"); }
             int before = out.size();
             try {
                 String url = resolveStreamUrl(id);        // подпись короткоживущая — на каждую попытку берём новую
@@ -789,7 +841,7 @@ public final class YandexMusicProvider implements MusicProvider {
                         prog[0] = out.size();
                         last[0] = System.nanoTime();
                         if (out.size() > MAX_TRACK_BYTES) throw new IOException(T.get("err.track_too_big"));
-                        if (cancelled(id)) { partial.put(id, out.toByteArray()); throw new java.util.concurrent.CancellationException("cancelled"); }
+                        if (cancelled.getAsBoolean()) { partial.put(id, out.toByteArray()); throw new java.util.concurrent.CancellationException("cancelled"); }
                     }
                 } finally { wd.cancel(false); }
                 if (total < 0 || out.size() >= total) return out.toByteArray();
@@ -901,9 +953,13 @@ public final class YandexMusicProvider implements MusicProvider {
         for (JsonElement e : variants) {
             JsonObject o = e.getAsJsonObject();
             if (!"mp3".equals(str(o, "codec"))) continue;
-            if (best == null || o.get("bitrateInKbps").getAsInt() > best.get("bitrateInKbps").getAsInt()) best = o;
+            // полная версия всегда лучше превью, даже с меньшим битрейтом
+            boolean pv = isPreview(o), bestPv = best != null && isPreview(best);
+            if (best == null || (bestPv && !pv)
+                    || (pv == bestPv && o.get("bitrateInKbps").getAsInt() > best.get("bitrateInKbps").getAsInt())) best = o;
         }
         if (best == null) throw new IOException(T.get("err.no_mp3"));
+        if (isPreview(best)) previews.add(trackId); else previews.remove(trackId);
 
         JsonObject x = send(base(best.get("downloadInfoUrl").getAsString() + "&format=json").GET().build());
         String host = x.get("host").getAsString(), path = x.get("path").getAsString();
@@ -912,7 +968,11 @@ public final class YandexMusicProvider implements MusicProvider {
         return "https://" + host + "/get-mp3/" + sign + "/" + ts + path;
     }
 
-    @Override public void stop() {
+    private static boolean isPreview(JsonObject o) {
+        return o.has("preview") && o.get("preview").isJsonPrimitive() && o.get("preview").getAsBoolean();
+    }
+
+    @Override public synchronized void stop() {
         generation.incrementAndGet();
         playLoading = false;
         player.stop();

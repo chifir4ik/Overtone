@@ -42,6 +42,7 @@ public final class ShareHud {
         if (Game.screen() == null) drawCrosshair(c, th, sc, dt);
         drawInvite(c, th, sc, dt);
         drawNotes(c, th, sc);
+        Canvas.uiShadow = true;   // тема светлого стиля выключает тень, а это HUD
     }
 
     /** Пиксельные наушники 8×7, scale — во сколько раз крупнее. (x, y) — левый верхний угол. */
@@ -87,9 +88,9 @@ public final class ShareHud {
             label(c, T.get("share.sent", sc.sentPulseName()), cx, cy + RING_R + 6, Math.min(255, fade * 2), 0xFFFFFF);
         } else if (sc.blockedAt() > 0 && blocked < 2200) {
             int fade = blocked > 1700 ? Math.round(255 * (2200 - blocked) / 500f) : 255;
-            label(c, sc.blockedReason(), cx, cy + RING_R + 6, fade, PlayerTheme.WARN & 0xFFFFFF);
+            label(c, sc.blockedReason(), cx, cy + RING_R + 6, fade, 0xE0AF68);
         } else if (a <= 6 && hintAlpha > 0.02f) {
-            label(c, T.get("share.hint", Hotkeys.shareHoldName()), cx, cy + RING_R + 6, Math.round(230 * hintAlpha), PlayerTheme.TEXT_MID & 0xFFFFFF);
+            label(c, T.get("share.hint", Hotkeys.shareHoldName()), cx, cy + RING_R + 6, Math.round(230 * hintAlpha), 0xB4B4C0);
         }
     }
 
@@ -156,16 +157,16 @@ public final class ShareHud {
         headphones(c, x + 12, y + 13, 2, 0xFFFFFFFF);
 
         int tx = x + 40, tw = x + w - 10 - tx;
-        c.text(c.trim(T.get("share.invite", show.name()), tw), tx, y + 9, PlayerTheme.TEXT_MAIN, true);
+        c.text(c.trim(T.get("share.invite", show.name()), tw), tx, y + 9, PlayerTheme.TEXT_MAIN, !th.light);
         int line = y + 20;
         if (playing) {
-            c.text(c.trim("♪ " + show.playing(), tw), tx, line, PlayerTheme.TEXT_MID, true);
+            c.text(c.trim("♪ " + show.playing(), tw), tx, line, PlayerTheme.TEXT_MID, !th.light);
             line += 11;
         }
         int kx = keycap(c, th, tx, line, Hotkeys.keyName(Hotkeys.Action.SHARE_ACCEPT), true);
-        c.text(T.get("share.listen"), kx + 4, line + 3, PlayerTheme.TEXT_MAIN, true);
+        c.text(T.get("share.listen"), kx + 4, line + 3, PlayerTheme.TEXT_MAIN, !th.light);
         kx = keycap(c, th, kx + 8 + c.textWidth(T.get("share.listen")), line, Hotkeys.keyName(Hotkeys.Action.SHARE_DECLINE), false);
-        c.text(T.get("share.no"), kx + 4, line + 3, PlayerTheme.TEXT_MID, true);
+        c.text(T.get("share.no"), kx + 4, line + 3, PlayerTheme.TEXT_MID, !th.light);
 
         long left = Math.max(0, ShareClient.INVITE_TTL_MS - (System.currentTimeMillis() - show.at()));
         int barW = w - 16, fill = Math.round(barW * (left / (float) ShareClient.INVITE_TTL_MS));
@@ -180,7 +181,7 @@ public final class ShareHud {
         PlayerTheme.rrect(c, x, y + 1, w, h, 3, PlayerTheme.argb(0x000000, 120));
         PlayerTheme.rrect(c, x, y, w, h, 3, primary ? th.accentHover : th.border);
         PlayerTheme.rrect(c, x + 1, y + 1, w - 2, h - 2, 2, primary ? th.accent : th.trackBg);
-        c.text(key, x + (w - c.textWidth(key)) / 2, y + 3, PlayerTheme.TEXT_MAIN, false);
+        c.text(key, x + (w - c.textWidth(key)) / 2, y + 3, primary ? PlayerTheme.ON_ACCENT : PlayerTheme.TEXT_MAIN, false);
         return x + w;
     }
 

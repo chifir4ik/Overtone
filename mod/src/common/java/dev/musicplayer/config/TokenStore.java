@@ -29,6 +29,12 @@ public final class TokenStore {
         }
     }
 
+    /** Ключ убранного источника текстов больше не нужен: не держим его в файле. */
+    public static synchronized void dropOldKeys() {
+        JsonObject o = read();
+        if (o.remove("spicyLyricsKey") != null) write(o);
+    }
+
     private static Path file() { return Env.configDir().resolve("musicplayer.json"); }
 
     private static JsonObject read() {

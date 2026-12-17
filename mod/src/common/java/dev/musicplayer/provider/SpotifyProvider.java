@@ -5,6 +5,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import dev.musicplayer.MusicPlayerMod;
+import dev.musicplayer.config.PlayerConfig;
 import dev.musicplayer.config.TokenStore;
 import dev.musicplayer.model.MusicEntity;
 import dev.musicplayer.model.Page;
@@ -68,8 +69,33 @@ public final class SpotifyProvider implements MusicProvider {
    private volatile String deviceId;
    private volatile String deviceName = "";
    private volatile boolean deviceActive;
-   /** Альбом каждого трека из поиска и списков: трек запускается внутри него, см. startRemote. */
+   private volatile String userId = TokenStore.get("spotifyUserId");
+   /**
+    * Альбом каждого трека из поиска и списков. Раньше трек всегда запускался внутри своего альбома — из-за этого
+    * Spotify после конца трека продолжал играть альбом вместо «Любимых». Теперь альбом — только запасной вариант,
+    * если устройство не приняло трек иначе (см. startRemote).
+    */
    private static final Map<String, String> ALBUMS = new ConcurrentHashMap<>();
+   /** Откуда запускать следующий трек: контекст Spotify («Любимые», плейлист) или список треков очереди. */
+   /** Особый контекст: «Любимые» пользователя (адрес вида spotify:user:ID:collection узнаётся при запуске). */
+   public static final String LIKED = "liked";
+
+   public record PlayContext(String contextUri, List<String> trackIds) {
+      public static final PlayContext NONE = new PlayContext(null, List.of());
+   }
+   private volatile PlayContext nextContext = PlayContext.NONE;
+   private volatile PlayContext startedContext = PlayContext.NONE;
+   /** Трек уже перезапускали внутри альбома, потому что иначе устройство его не заиграло. */
+   private volatile boolean albumRetried;
+   /** Что Spotify играл при последнем опросе: если он сам уже перешёл на нужный трек, команду play не шлём. */
+   private volatile String observedId = "";
+   private volatile long observedProgress;
+   private volatile long observedAt;
+   private volatile boolean observedPlaying;
+   /** Позиция трека, на которой его видели последний раз, пока он ещё был текущим: для конца трека с кроссфейдом. */
+   private volatile long lastSeenPosition;
+   /** Кроссфейд в Spotify бывает до 12 с: столько до конца трек может смениться сам. */
+   private static final long CROSSFADE_WINDOW_MS = 15000L;
    private volatile Runnable finished;
    private volatile String playingId;
    private volatile long durationMs;
@@ -100,6 +126,16 @@ public final class SpotifyProvider implements MusicProvider {
       return this.isLoggedIn() ? this.userName : "";
    }
 
+   @Override
+   public Set<MusicEntity.Kind> searchKinds() {
+      return Set.of(MusicEntity.Kind.PLAYLIST);
+   }
+
+   @Override
+   public boolean hasMyPlaylists() {
+      return this.isLoggedIn();
+   }
+
    public String savedClientId() {
       return orEmpty(this.clientId);
    }
@@ -114,6 +150,8 @@ public final class SpotifyProvider implements MusicProvider {
       this.likedIds.clear();
       TokenStore.set("spotifyRefresh", null);
       TokenStore.set("spotifyName", null);
+      TokenStore.set("spotifyUserId", null);
+      this.userId = null;
    }
 
    public CompletableFuture<Void> login(String input) {
@@ -155,6 +193,8 @@ public final class SpotifyProvider implements MusicProvider {
             String name = Json.str(me, "display_name");
             this.userName = name.isBlank() ? Json.str(me, "id") : name;
             TokenStore.set("spotifyName", this.userName);
+            this.userId = Json.str(me, "id");
+            TokenStore.set("spotifyUserId", this.userId);
             this.refreshLikes();
             return null;
          });
@@ -610,17 +650,75 @@ public final class SpotifyProvider implements MusicProvider {
       }
    }
 
-   private void startRemote(Track t) throws Exception {
+   /** Контекст для следующего play(): ставит контроллер (откуда трек — «Любимые», плейлист или просто очередь). */
+   public void setContext(PlayContext c) {
+      this.nextContext = c == null ? PlayContext.NONE : c;
+   }
+
+   /** «Любимые» как контекст Spotify: тогда после конца трека приложение само продолжит «Любимые», а не альбом. */
+   public String likedContextUri() {
+      String id = this.userId;
+      if (id == null || id.isEmpty()) {
+         try {
+            id = Json.str(this.api("GET", "/me", null), "id");
+            if (!id.isEmpty()) {
+               this.userId = id;
+               TokenStore.set("spotifyUserId", id);
+            }
+         } catch (Exception e) {
+            return null;
+         }
+      }
+      return id == null || id.isEmpty() ? null : "spotify:user:" + id + ":collection";
+   }
+
+   private static String uri(String trackId) {
+      return "spotify:track:" + trackId;
+   }
+
+   /**
+    * Тело команды play. Порядок: контекст («Любимые» или плейлист) с нужного трека, затем список треков очереди
+    * (Spotify сам продолжит её, если Overtone не успеет переключить), и только если устройство не приняло трек
+    * ни так, ни так, — альбом трека, как раньше.
+    */
+   private String playBody(Track t, PlayContext ctx, boolean album) {
+      String offset = ",\"offset\":{\"uri\":\"" + uri(t.id()) + "\"},\"position_ms\":0}";
+      if (album) {
+         String a = this.albumOf(t.id());
+         if (!a.isEmpty()) return "{\"context_uri\":\"" + a + "\"" + offset;
+      }
+      String context = LIKED.equals(ctx.contextUri()) ? this.likedContextUri() : ctx.contextUri();
+      if (!album && context != null) return "{\"context_uri\":\"" + context + "\"" + offset;
+      StringBuilder uris = new StringBuilder("{\"uris\":[\"").append(uri(t.id())).append('"');
+      int n = 0;
+      for (String id : ctx.trackIds()) {
+         if (id == null || id.equals(t.id())) continue;
+         if (++n > 40) break;
+         uris.append(",\"").append(uri(id)).append('"');
+      }
+      return uris.append("],\"position_ms\":0}").toString();
+   }
+
+   private void startRemote(Track t, PlayContext ctx, boolean album) throws Exception {
       // устройство выбираем заново: его могли сменить в самом Spotify или закрыть с тех пор
       this.deviceId = null;
       // Спящее приложение часто принимает команду и ничего не играет: сначала переводим воспроизведение на него
       if (!this.deviceActive) this.transfer(this.device());
-      // Одиночный трек ("uris") приложение Spotify у части людей молча сбрасывает и встаёт пустым,
-      // а тот же трек внутри своего альбома включает сразу. Поэтому играем альбом с нужного трека.
-      String album = this.albumOf(t.id());
-      String body = album.isEmpty()
-            ? "{\"uris\":[\"spotify:track:" + t.id() + "\"],\"position_ms\":0}"
-            : "{\"context_uri\":\"" + album + "\",\"offset\":{\"uri\":\"spotify:track:" + t.id() + "\"},\"position_ms\":0}";
+      String body = this.playBody(t, ctx, album);
+      try {
+         this.sendPlay(body);
+      } catch (HttpError e) {
+         // контекст «Любимых» или чужой плейлист устройство может не принять: тогда список треков
+         if (e.status / 100 == 4 && !album && ctx.contextUri() != null) {
+            MusicPlayerMod.LOGGER.info("Spotify: context {} rejected (HTTP {}), playing the queue instead", ctx.contextUri(), e.status);
+            this.sendPlay(this.playBody(t, new PlayContext(null, ctx.trackIds()), false));
+         } else {
+            throw e;
+         }
+      }
+   }
+
+   private void sendPlay(String body) throws Exception {
       try {
          this.player("PUT", "/play", body);
       } catch (HttpError e) {
@@ -664,31 +762,61 @@ public final class SpotifyProvider implements MusicProvider {
       }
    }
 
+   /** Через приложение (D-Bus) или через Web API: на Linux по умолчанию приложение, см. настройку «Spotify на Linux». */
+   private static boolean viaApp() {
+      PlayerConfig.SpotifyControl c = PlayerConfig.get().spotifyControl;
+      if (c == PlayerConfig.SpotifyControl.WEB_API) return false;
+      return Mpris.available();
+   }
+
    @Override
    public CompletableFuture<Void> play(Track t) {
       int my = this.generation.incrementAndGet();
+      PlayContext ctx = this.nextContext;
+      this.nextContext = PlayContext.NONE;
+      // Spotify уже сам перешёл на этот трек (конец предыдущего в том же контексте): не перезапускаем его с нуля
+      long now = System.currentTimeMillis();
+      if (t.id().equals(this.observedId) && this.observedPlaying && now - this.observedAt < 3000L && this.observedProgress < 10000L) {
+         this.lastTrack = t;
+         this.durationMs = t.durationMs();
+         this.progressMs = this.observedProgress + (now - this.observedAt);
+         this.progressAt = now;
+         this.startedAt = now - this.progressMs;
+         this.lastSeenPosition = this.progressMs;
+         this.confirmed = true;
+         this.albumRetried = false;
+         this.startedContext = ctx;
+         this.playing = true;
+         this.playingId = t.id();
+         this.sentVolume = -1;
+         this.ensurePoller();
+         return CompletableFuture.completedFuture(null);
+      }
       this.playingId = null;
       this.playing = false;
       this.lastTrack = t;
       return Background.run(() -> {
-         // на Linux команда play из Web API вешает приложение, поэтому играем через него самого (MPRIS)
-         this.local = Mpris.available();
-         if (!this.local && Mpris.linux()) {
+         // на Linux команда play из Web API вешала приложение, поэтому по умолчанию играем через него самого (MPRIS)
+         this.local = viaApp();
+         if (!this.local && Mpris.linux() && PlayerConfig.get().spotifyControl != PlayerConfig.SpotifyControl.WEB_API) {
             throw new IOException(T.get(Mpris.sandboxed() ? "err.sp_flatpak" : "err.sp_open_app"));
          }
 
          if (this.local) {
-            Mpris.openUri("spotify:track:" + t.id());
+            Mpris.openUri(uri(t.id()));
          } else {
-            this.startRemote(t);
+            this.startRemote(t, ctx, false);
          }
 
          if (this.generation.get() == my) {
             this.confirmed = false;
+            this.albumRetried = false;
+            this.startedContext = ctx;
             this.durationMs = t.durationMs();
             this.progressMs = 0L;
             this.progressAt = System.currentTimeMillis();
             this.startedAt = this.progressAt;
+            this.lastSeenPosition = 0L;
             this.playing = true;
             this.playingId = t.id();
             this.sentVolume = -1;
@@ -873,6 +1001,11 @@ public final class SpotifyProvider implements MusicProvider {
          itemId = present ? st.trackId() : "";
          isPlaying = present && st.playing();
          progress = present ? st.positionMs() : 0L;
+         // региональная копия трека приходит с другим id, но с тем же названием
+         if (present && id != null && !itemId.equals(id) && this.lastTrack != null && !st.title().isEmpty()
+               && st.title().equalsIgnoreCase(this.lastTrack.title()) && progress < this.durationMs) {
+            itemId = id;
+         }
       } else {
          JsonObject s = this.api("GET", "/me/player?market=from_token", null);
          present = s.size() != 0;
@@ -887,9 +1020,13 @@ public final class SpotifyProvider implements MusicProvider {
          isPlaying = "true".equals(Json.str(s, "is_playing"));
          progress = s.has("progress_ms") && !s.get("progress_ms").isJsonNull() ? s.get("progress_ms").getAsLong() : 0L;
       }
+      long now = System.currentTimeMillis();
+      this.observedId = present ? itemId : "";
+      this.observedProgress = progress;
+      this.observedAt = now;
+      this.observedPlaying = isPlaying;
 
       if (id != null && gen == this.generation.get() && id.equals(this.playingId)) {
-         long now = System.currentTimeMillis();
          boolean settling = now - this.startedAt < SETTLE_MS;
          boolean nearEnd = this.durationMs > 0L && this.positionMs() >= this.durationMs - END_WINDOW_MS;
          if (present && itemId.equals(id) && isPlaying) {
@@ -902,42 +1039,66 @@ public final class SpotifyProvider implements MusicProvider {
             if (nearEnd && !settling && (wrapped || stoppedAtEnd)) {
                this.finish(gen);
             } else if (!this.confirmed && !settling && !isPlaying) {
-               // трек принят, но устройство так и не заиграло (стоит на нуле): говорим, а не висим молча
-               this.playingId = null;
-               this.playing = false;
-               this.deviceId = null;
-               Consumer<String> sink = this.errorSink;
-               if (sink != null) sink.accept(T.get("err.sp_stuck", this.deviceName));
+               // трек принят, но устройство так и не заиграло (стоит на нуле)
+               this.notStarted(gen, id, present, itemId, isPlaying);
             } else {
                this.progressMs = progress;
                this.progressAt = now;
                this.playing = isPlaying;
+               if (this.confirmed) this.lastSeenPosition = progress;
             }
          } else if (!settling) {
-            if (nearEnd) {
+            // Трек сменился сам. С кроссфейдом это случается за несколько секунд до конца, поэтому смотрим
+            // не только на «последние 3 секунды», а на то, где трек видели в последний раз.
+            long left = this.durationMs - Math.max(this.lastSeenPosition, Math.min(this.positionMs(), this.durationMs));
+            // запасной признак по часам: у некоторых сборок Spotify позиция по D-Bus стоит на нуле
+            long elapsed = now - this.startedAt;
+            boolean byClock = this.durationMs > 0L && elapsed >= this.durationMs - CROSSFADE_WINDOW_MS && elapsed <= this.durationMs + 30000L;
+            boolean endedByItself = nearEnd || this.confirmed && this.durationMs > 0L && (left <= CROSSFADE_WINDOW_MS || byClock);
+            if (endedByItself) {
                this.finish(gen);
+            } else if (!this.confirmed) {
+               this.notStarted(gen, id, present, itemId, isPlaying);
             } else {
+               // трек переключили в самом приложении Spotify: дальше им управляет оно
                this.playingId = null;
                this.playing = false;
-               if (!this.confirmed) {
-                  // так и не заиграл: говорим об этом, а не показываем молча остановленный плеер
-                  MusicPlayerMod.LOGGER.info("Spotify: asked for {} on \"{}\", player reports {}",
-                        id, this.deviceName, present ? "track " + itemId + (isPlaying ? " playing" : " paused") : "nothing");
-                  this.deviceId = null;
-                  Consumer<String> sink = this.errorSink;
-                  if (sink != null) {
-                     sink.accept(T.get("err.sp_not_started"));
-                  }
-               }
             }
          }
       }
    }
 
+   /** Устройство не заиграло трек: один раз пробуем внутри альбома (так его принимают капризные клиенты), потом говорим об ошибке. */
+   private void notStarted(int gen, String id, boolean present, String itemId, boolean isPlaying) {
+      Track t = this.lastTrack;
+      if (!this.local && !this.albumRetried && t != null && t.id().equals(id)) {
+         this.albumRetried = true;
+         MusicPlayerMod.LOGGER.info("Spotify: \"{}\" did not start {}, retrying inside its album", this.deviceName, id);
+         try {
+            this.startRemote(t, this.startedContext, true);
+            if (this.generation.get() == gen) {
+               this.startedAt = System.currentTimeMillis();
+               this.progressMs = 0L;
+               this.progressAt = this.startedAt;
+            }
+            return;
+         } catch (Exception e) {
+            MusicPlayerMod.LOGGER.debug("Spotify album retry failed: {}", e.getMessage());
+         }
+      }
+      this.playingId = null;
+      this.playing = false;
+      this.deviceId = null;
+      MusicPlayerMod.LOGGER.info("Spotify: asked for {} on \"{}\", player reports {}",
+            id, this.deviceName, present ? "track " + itemId + (isPlaying ? " playing" : " paused") : "nothing");
+      Consumer<String> sink = this.errorSink;
+      if (sink != null) sink.accept(T.get(present && itemId.equals(id) ? "err.sp_stuck" : "err.sp_not_started", this.deviceName));
+   }
+
    private boolean sameSong(JsonObject item) {
       Track t = this.lastTrack;
       if (t == null || item.size() == 0) return false;
-      long d = item.has("duration_ms") ? item.get("duration_ms").getAsLong() : -1L;
+      long d = item.has("duration_ms") && item.get("duration_ms").isJsonPrimitive() ? item.get("duration_ms").getAsLong() : -1L;
       return Json.str(item, "name").equalsIgnoreCase(t.title()) && Math.abs(d - t.durationMs()) < 3000L;
    }
 
@@ -950,6 +1111,111 @@ public final class SpotifyProvider implements MusicProvider {
             r.run();
          }
       }
+   }
+
+   // --- Smart Shuffle ---
+
+   /** Рекомендации Spotify отключены для новых приложений (с конца 2024): если сервер их не отдаёт, больше не спрашиваем. */
+   private volatile boolean nativeRecoDead;
+   /** Кандидаты по артисту Deezer: связанные артисты и их популярные треки. */
+   private final Map<String, List<JsonObject>> smartPool = new ConcurrentHashMap<>();
+   private static final java.util.Random RNG = new java.util.Random();
+
+   /**
+    * Похожий трек для Smart Shuffle: сначала рекомендации самого Spotify (у старых приложений они ещё работают), потом
+    * связанные артисты из открытого API Deezer — их популярные треки ищутся обратно в Spotify. exclude — то, что уже
+    * есть в очереди или недавно играло: такое не предлагаем, как и треки из «Любимых».
+    */
+   public CompletableFuture<Track> recommend(Track seed, Set<String> exclude) {
+      return Background.run(() -> {
+         Set<String> skip = new java.util.HashSet<>(exclude);
+         skip.addAll(this.likedIds);
+         skip.add(seed.id());
+         Track t = this.nativeRecommendation(seed, skip);
+         if (t == null) t = this.viaDeezer(seed, skip);
+         if (t == null) throw new IOException(T.get("err.smart_nothing"));
+         return t;
+      });
+   }
+
+   private Track nativeRecommendation(Track seed, Set<String> skip) {
+      if (this.nativeRecoDead) return null;
+      try {
+         JsonObject r = this.api("GET", "/recommendations?limit=20&seed_tracks=" + enc(seed.id()), null);
+         List<Track> list = new ArrayList<>();
+         addTracks(list, Json.array(r, "tracks"), false);
+         java.util.Collections.shuffle(list, RNG);
+         for (Track t : list) if (!skip.contains(t.id())) return t;
+         return null;
+      } catch (HttpError e) {
+         if (e.status == 403 || e.status == 404 || e.status == 410) {
+            this.nativeRecoDead = true;
+            MusicPlayerMod.LOGGER.info("Spotify recommendations unavailable for this app (HTTP {}), using related artists", e.status);
+         }
+         return null;
+      } catch (Exception e) {
+         return null;
+      }
+   }
+
+   private Track viaDeezer(Track seed, Set<String> skip) throws Exception {
+      String artist = YouTubeMusicProvider.firstArtist(seed.artist());
+      JsonObject found = DeezerApi.find(artist, seed.title());
+      if (found == null) return null;
+      String artistId = Json.str(Json.obj(found, "artist"), "id");
+      if (artistId.isEmpty()) return null;
+      List<JsonObject> pool = new ArrayList<>(this.candidates(artistId));
+      java.util.Collections.shuffle(pool, RNG);
+      Set<String> skipNames = new java.util.HashSet<>();
+      skipNames.add(YouTubeMusicProvider.norm(seed.title()));
+      int tries = 0;
+      for (JsonObject c : pool) {
+         if (++tries > 8) break;
+         String title = Json.str(c, "title");
+         String by = Json.str(Json.obj(c, "artist"), "name");
+         if (title.isEmpty() || !skipNames.add(YouTubeMusicProvider.norm(title))) continue;
+         Track t = this.findOnSpotify(title, by, skip);
+         if (t != null) return t;
+      }
+      return null;
+   }
+
+   private List<JsonObject> candidates(String deezerArtistId) throws Exception {
+      List<JsonObject> cached = this.smartPool.get(deezerArtistId);
+      if (cached != null) return cached;
+      List<JsonObject> out = new ArrayList<>();
+      List<String> related = new ArrayList<>();
+      for (JsonElement e : Json.array(DeezerApi.get("/artist/" + deezerArtistId + "/related?limit=15"), "data")) {
+         if (e.isJsonObject() && !Json.str(e.getAsJsonObject(), "id").isEmpty()) related.add(Json.str(e.getAsJsonObject(), "id"));
+      }
+      java.util.Collections.shuffle(related, RNG);
+      for (String id : related.subList(0, Math.min(5, related.size()))) {
+         for (JsonElement e : Json.array(DeezerApi.get("/artist/" + id + "/top?limit=8"), "data")) if (e.isJsonObject()) out.add(e.getAsJsonObject());
+      }
+      // немного и того же исполнителя: так звучит Smart Shuffle и в самом Spotify
+      List<JsonObject> own = new ArrayList<>();
+      for (JsonElement e : Json.array(DeezerApi.get("/artist/" + deezerArtistId + "/top?limit=10"), "data")) if (e.isJsonObject()) own.add(e.getAsJsonObject());
+      java.util.Collections.shuffle(own, RNG);
+      out.addAll(own.subList(0, Math.min(3, own.size())));
+      if (this.smartPool.size() > 60) this.smartPool.clear();
+      this.smartPool.put(deezerArtistId, out);
+      return out;
+   }
+
+   private Track findOnSpotify(String title, String artist, Set<String> skip) throws Exception {
+      String q = "track:\"" + title.replace("\"", "") + "\" artist:\"" + artist.replace("\"", "") + "\"";
+      JsonObject r = this.api("GET", "/search?type=track&limit=5&q=" + enc(q), null);
+      List<Track> list = new ArrayList<>();
+      addTracks(list, Json.array(Json.obj(r, "tracks"), "items"), false);
+      String nt = YouTubeMusicProvider.norm(title), na = YouTubeMusicProvider.norm(artist);
+      for (Track t : list) {
+         if (skip.contains(t.id())) continue;
+         String tt = YouTubeMusicProvider.norm(t.title()), ta = YouTubeMusicProvider.norm(t.artist());
+         boolean titleOk = tt.equals(nt) || !nt.isEmpty() && (tt.startsWith(nt) || nt.startsWith(tt));
+         boolean artistOk = na.isEmpty() || ta.contains(na) || na.contains(ta);
+         if (titleOk && artistOk) return t;
+      }
+      return null;
    }
 
    private static String randomToken(int bytes) {

@@ -8,8 +8,11 @@ import dev.musicplayer.audio.Mp3Player;
 import dev.musicplayer.audio.OggPlayer;
 import dev.musicplayer.audio.PcmPlayer;
 import dev.musicplayer.local.LocalLibrary;
+import dev.musicplayer.local.LocalPlaylists;
 import dev.musicplayer.lyrics.LrcParser;
 import dev.musicplayer.model.LyricLine;
+import dev.musicplayer.model.MusicEntity;
+import dev.musicplayer.model.Page;
 import dev.musicplayer.model.Platform;
 import dev.musicplayer.model.Track;
 import dev.musicplayer.util.Browser;
@@ -17,13 +20,15 @@ import dev.musicplayer.util.Browser;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 /** Музыка с компьютера: mp3, flac, ogg (Vorbis), m4a (AAC) и wav/aiff/au. Аккаунт не нужен, ничего не уходит в сеть. */
-public final class LocalMusicProvider implements MusicProvider {
+public final class LocalMusicProvider implements MusicProvider, ReserveSource {
     private static final long MAX_FILE_BYTES = 400L << 20;
 
 
@@ -64,6 +69,38 @@ public final class LocalMusicProvider implements MusicProvider {
     /** Убирает трек из библиотеки; сам файл остаётся на диске. */
     public boolean remove(String trackId) { return library.remove(trackId); }
 
+    /** Список плейлистов ({@link MusicEntity#MINE}, первой строкой «Новый плейлист») или сам плейлист; null — его удалили. */
+    public Page page(MusicEntity e) {
+        if (e.isMine()) {
+            List<MusicEntity> all = new ArrayList<>(List.of(MusicEntity.NEW));
+            for (LocalPlaylists.Info i : LocalPlaylists.list()) all.add(entity(i));
+            return new Page(e, List.of(), all);
+        }
+        LocalPlaylists.Info i = LocalPlaylists.get(e.id());
+        return i == null ? null : new Page(entity(i), tracks(i), List.of());
+    }
+
+    private List<Track> tracks(LocalPlaylists.Info i) { return i.tracks().stream().map(library::track).filter(Objects::nonNull).toList(); }
+
+    private MusicEntity entity(LocalPlaylists.Info i) {
+        return new MusicEntity(MusicEntity.Kind.PLAYLIST, i.id(), i.name(), T.tracks(tracks(i).size()), null);
+    }
+
+    @Override public CompletableFuture<Page> open(MusicEntity e) {
+        Page pg = page(e);
+        return pg == null ? MusicProvider.super.open(e) : CompletableFuture.completedFuture(pg);
+    }
+
+    /** Файлы и папки — сразу в библиотеку и в плейлист; ответ — сколько песен в них нашлось. */
+    public CompletableFuture<Integer> addToPlaylist(List<Path> paths, String playlist) {
+        return Background.run(() -> {
+            library.addPaths(paths);
+            List<String> ids = library.idsOf(paths);
+            LocalPlaylists.set(playlist, ids, true);
+            return ids.size();
+        });
+    }
+
     @Override public CompletableFuture<List<Track>> search(String query) { return Background.run(() -> library.search(query)); }
 
     @Override public CompletableFuture<List<Track>> likedTracks() { return Background.run(() -> library.search("")); }
@@ -77,7 +114,6 @@ public final class LocalMusicProvider implements MusicProvider {
                 throw new IOException(T.get("err.file_missing"));
             if (Files.size(file) > MAX_FILE_BYTES) throw new IOException(T.get("err.file_too_big"));
             byte[] data = Files.readAllBytes(file);
-            if (generation.get() != my) return null;
             LocalLibrary.Kind kind = LocalLibrary.kindOf(file);
             AudioEngine e = kind == null ? pcm : switch (kind) {
                 case MP3 -> mp3;
@@ -86,17 +122,30 @@ public final class LocalMusicProvider implements MusicProvider {
                 case MP4 -> aac;
                 case PCM -> pcm;
             };
-            engine = e;
-            e.setVolume(volume);
-            e.play(data, 0, () -> {
-                Runnable r = finished;
-                if (generation.get() == my && r != null) r.run();
-            });
+            // проверка и запуск под тем же замком, что и stop(): иначе трек, переключённый во время чтения файла, всё равно заигрывал
+            synchronized (this) {
+                if (generation.get() != my) return null;
+                engine = e;
+                e.setVolume(volume);
+                e.play(data, 0, () -> {
+                    Runnable r = finished;
+                    if (generation.get() == my && r != null) r.run();
+                });
+            }
             return null;
         });
     }
 
-    @Override public void stop() {
+    @Override public byte[] reserveAudio(Track t, java.util.function.BooleanSupplier cancelled) throws Exception {
+        Path file = library.pathOf(t.id());
+        if (file == null || !Files.isRegularFile(file)) throw new IOException(T.get("err.file_missing"));
+        // WAV и прочий PCM плеер площадок не играет
+        if (LocalLibrary.kindOf(file) == LocalLibrary.Kind.PCM) throw new IOException("PCM");
+        if (Files.size(file) > StreamingProvider.MAX_TRACK_BYTES) throw new IOException(T.get("err.file_too_big"));
+        return Files.readAllBytes(file);
+    }
+
+    @Override public synchronized void stop() {
         generation.incrementAndGet();
         for (AudioEngine e : engines) e.stop();
     }

@@ -24,6 +24,8 @@ final class Mpris {
    private static final Pattern POSITION = Pattern.compile("'Position': <int64 (-?\\d+)>");
    private static final Pattern TRACK = Pattern.compile("'mpris:trackid': <'[^']*/([A-Za-z0-9]+)'>");
    private static final Pattern LENGTH = Pattern.compile("'mpris:length': <u?int64 (\\d+)>");
+   /** GVariant пишет строку в одинарных кавычках, а если в ней есть апостроф — в двойных. */
+   private static final Pattern TITLE = Pattern.compile("'xesam:title': <(?:'((?:[^'\\\\]|\\\\.)*)'|\"((?:[^\"\\\\]|\\\\.)*)\")>");
    private static final boolean LINUX = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("linux");
    private static final boolean FLATPAK = java.nio.file.Files.exists(java.nio.file.Path.of("/.flatpak-info"));
    private static volatile long checkedAt;
@@ -90,8 +92,12 @@ final class Mpris {
          Matcher pos = POSITION.matcher(out);
          Matcher tr = TRACK.matcher(out);
          Matcher len = LENGTH.matcher(out);
+         Matcher title = TITLE.matcher(out);
+         String t = "";
+         if (title.find()) t = (title.group(1) != null ? title.group(1) : title.group(2)).replaceAll("\\\\(.)", "$1");
          return new Mpris.State(
-            st.group(1), pos.find() ? Long.parseLong(pos.group(1)) / 1000L : 0L, tr.find() ? tr.group(1) : "", len.find() ? Long.parseLong(len.group(1)) / 1000L : 0L
+            st.group(1), pos.find() ? Long.parseLong(pos.group(1)) / 1000L : 0L, tr.find() ? tr.group(1) : "",
+            len.find() ? Long.parseLong(len.group(1)) / 1000L : 0L, t
          );
       }
    }
@@ -128,7 +134,7 @@ final class Mpris {
       void run() throws Exception;
    }
 
-   record State(String status, long positionMs, String trackId, long lengthMs) {
+   record State(String status, long positionMs, String trackId, long lengthMs, String title) {
       boolean playing() {
          return "Playing".equals(this.status);
       }

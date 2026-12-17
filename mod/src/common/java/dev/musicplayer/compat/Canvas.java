@@ -14,6 +14,21 @@ import java.util.List;
  * см. LICENSE-SpotifyMusicMod.txt.
  */
 public abstract class Canvas {
+    /**
+     * Тень у текста окон мода. На светлых стилях (Windows XP, сакура, плакат) тёмный текст с тенью выглядит грязно,
+     * поэтому тема выключает её на время отрисовки окна; после кадра окно возвращает true.
+     */
+    public static boolean uiShadow = true;
+
+    /**
+     * Тень вдвое темнее букв, поэтому у тёмного текста (на светлой кнопке) она сливается с буквами в кашу:
+     * такие строки рисуем без тени в любом стиле.
+     */
+    private static boolean shadowFor(int argb) {
+        int luma = 54 * (argb >> 16 & 255) + 183 * (argb >> 8 & 255) + 19 * (argb & 255);
+        return uiShadow && luma > 80 * 256;
+    }
+
     /** Прозрачность, которая домножается на всё, что рисуется (выцветание окон). */
     protected float opacity = 1f;
 
@@ -40,7 +55,8 @@ public abstract class Canvas {
     /** Углы, а не размер: как у ванильного fill. */
     public abstract void fill(int x1, int y1, int x2, int y2, int argb);
     public abstract void text(Font font, String value, int x, int y, int argb, boolean shadow);
-    public abstract void text(Font font, FormattedCharSequence value, int x, int y, int argb);
+    /** Строка с тенью по умолчанию для окон мода (см. {@link #uiShadow}). */
+    public void text(Font font, FormattedCharSequence value, int x, int y, int argb) { textSeq(font, value, x, y, argb, shadowFor(argb)); }
     /** То же, но с выбором тени: нужно тексту песен своим шрифтом. */
     public abstract void textSeq(Font font, FormattedCharSequence value, int x, int y, int argb, boolean shadow);
     public abstract void texture(Tex texture, int x, int y, int width, int height, int textureSize, float alpha);
@@ -71,7 +87,7 @@ public abstract class Canvas {
         if (lyricMode) textSeq(font(), LyricFonts.seq(value), x, y, argb, shadow);
         else text(font(), value, x, y, argb, shadow);
     }
-    public void text(Font font, String value, int x, int y, int argb) { text(font, value, x, y, argb, true); }
+    public void text(Font font, String value, int x, int y, int argb) { text(font, value, x, y, argb, shadowFor(argb)); }
 
     public void push(float scale) {
         pushMatrix();

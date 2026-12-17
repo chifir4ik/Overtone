@@ -39,7 +39,7 @@ public final class VolumeRenderer {
         if (a < 0.02f) { if (!preview) alpha = 0f; return; }
 
         float vol = PlayerController.I.volume;
-        int accent = cfg.accentRgb();
+        int accent = Draw.accent(cfg);
         Draw.lastBox = null;
         switch (cfg.volumeStyle) {
             case COMPACT -> drawCompact(c, cfg, vol, a, accent);
@@ -121,7 +121,7 @@ public final class VolumeRenderer {
         speaker(c, x + (w - ICON_W) / 2, y + PAD, vol, a, accent);
 
         int tx = x + (w - trackW) / 2, ty = y + PAD + ICON_H + GAP;
-        Draw.roundedRect(c, tx, ty, trackW, trackH, 2, argb(0x3A3A44, Math.round(200 * a)));
+        Draw.roundedRect(c, tx, ty, trackW, trackH, 2, argb(Draw.track(), Math.round(200 * a)));
         int fill = Math.round(trackH * Math.max(0f, Math.min(1f, vol)));
         if (fill > 0) Draw.roundedRect(c, tx, ty + trackH - fill, trackW, fill, 2, argb(accent, a255(a)));
 

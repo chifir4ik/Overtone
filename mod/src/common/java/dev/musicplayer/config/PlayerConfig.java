@@ -36,6 +36,27 @@ public final class PlayerConfig {
     public SnowMode snowMode = SnowMode.SEASON;
     /** Можно ли возиться со снегом мышью: смахивать, скатывать в комья, лепить снеговиков. */
     public boolean snowPlay = true;
+    /** Масштаб окон мода (плеер, настройки, редакторы): 0 — как в игре (но не больше, чем помещается), 1..6 — свой. */
+    public int uiScale = 0;
+    /**
+     * Оформление мода: окна (плеер, настройки, редакторы, подсказки) и виджеты на экране. У каждого стиля свой
+     * цвет акцента, он ставится при выборе стиля, но его можно поменять.
+     */
+    public enum Style {
+        CLASSIC(-1), GLASS(0x0A84FF), CYBER(0xFCEE0A), SOVIET(0xC8231B), AERO(0x3A8CFF), RAIN(0x7FB8C6), CHERRY(0xF28CC8),
+        VK(0x4A76A8), CASINO(0xF4C430), PROGRAM(0x36AC69), CRT(0x67C592), GLOOM(0x9AA8D8), SUNSET(0xFF63EF), WEB(0x6A7BFF),
+        GRAVE(0xA8B2C0), PUMPCAT(0xFF8A00), MONSTER(0x2AFF00), WINTER(0xFFAC07), FOREST(0x4FC2B4), GTA(0xFF2C9C), CUSTOM(-1);
+        /** Акцент, который ставится при выборе стиля; -1 — не менять. */
+        public final int accent;
+        Style(int accent) { this.accent = accent; }
+    }
+    public Style style = Style.CLASSIC;
+    /** Стиль рисует и фон виджетов на экране (карточка трека, громкость, визуализатор). */
+    public boolean styleHud = true;
+    /** Своя картинка фона: имя файла в config/musicplayer-bg (стиль CUSTOM). */
+    public String customBg = "";
+    /** Раз за запуск спрашивать CurseForge, не вышла ли новая версия. */
+    public boolean checkUpdates = true;
     /** Размер окна, % от базового (560 x 330); на маленьких экранах окно всё равно не выходит за край. */
     public int windowScale = 100;
     /** Сторона обложки в окне, px. */
@@ -50,8 +71,10 @@ public final class PlayerConfig {
     /** Пословные тексты из AMLL TTML DB (раз в несколько дней скачивается индекс с GitHub). */
     public boolean amllLyrics = true;
 
-    /** KuGou: неофициальный API китайского сервиса, поэтому по умолчанию выключено. */
-    public boolean kugouLyrics = false;
+    /** KuGou, NetEase, QQ Music: неофициальные API китайских сервисов, по умолчанию включены (отключаются в «Общих»). */
+    public boolean kugouLyrics = true;
+    public boolean neteaseLyrics = true;
+    public boolean qqLyrics = true;
 
     public boolean discordPresence = true;
     /** Значок в табе у других игроков с Overtone и возможность позвать тебя в «наушник». */
@@ -75,6 +98,32 @@ public final class PlayerConfig {
      * По умолчанию выключено: иначе ползунки ванильной музыки приглушают плеер, а он должен играть сам по себе.
      */
     public boolean useGameVolume = false;
+
+    /**
+     * Куда выводить звук: AUTO — Java Sound, а если его нет (Android-лаунчеры), OpenAL игры; JAVA_SOUND — только Java Sound
+     * (можно выбрать устройство); OPENAL — через OpenAL самой игры, на то же устройство, что и звуки Minecraft.
+     */
+    public enum AudioBackend { AUTO, JAVA_SOUND, OPENAL }
+    public AudioBackend audioBackend = AudioBackend.AUTO;
+
+    /** Apple Music и Deezer: полные треки ищутся на YouTube Music, иначе играют 30-секундные отрывки площадки. */
+    public boolean fullTracksViaYoutube = true;
+    /**
+     * yt-dlp для звука YouTube: мод сам скачивает его с GitHub и обновляет при каждом запуске (ночные сборки выходят
+     * каждый день и быстрее чинят YouTube). OFF — только встроенные клиенты.
+     */
+    public enum YtDlpMode { OFF, STABLE, NIGHTLY }
+    public YtDlpMode ytDlp = YtDlpMode.NIGHTLY;
+
+    /**
+     * Как управлять Spotify на Linux: APP — через само приложение по D-Bus (MPRIS), как раньше; WEB_API — через Web API,
+     * как на Windows и macOS: тогда трек запускается внутри «Любимых» или плейлиста, а приложение не открывает альбом.
+     */
+    public enum SpotifyControl { APP, WEB_API }
+    public SpotifyControl spotifyControl = SpotifyControl.APP;
+
+    /** Smart Shuffle в Spotify: после скольких своих треков вставлять один похожий (рекомендованный). */
+    public int smartShuffleEvery = 2;
 
     /** Имя устройства вывода Java Sound. Пусто — системное по умолчанию (оно не всегда совпадает с тем, что выбрано в Minecraft). */
     public String audioDevice = "";
@@ -126,8 +175,15 @@ public final class PlayerConfig {
         if (waveAccent == null) waveAccent = d.waveAccent;
         if (customAccent < 0 || customAccent > 0xFFFFFF) customAccent = -1;
         if (audioDevice == null) audioDevice = "";
+        if (audioBackend == null) audioBackend = AudioBackend.AUTO;
+        if (spotifyControl == null) spotifyControl = SpotifyControl.APP;
+        if (ytDlp == null) ytDlp = YtDlpMode.NIGHTLY;
+        smartShuffleEvery = Math.max(1, Math.min(5, smartShuffleEvery));
         if (windowAnim == null) windowAnim = d.windowAnim;
         if (snowMode == null) snowMode = SnowMode.SEASON;
+        if (style == null) style = Style.CLASSIC;
+        if (customBg == null || customBg.contains("/") || customBg.contains("\\")) customBg = "";
+        uiScale = Math.max(0, Math.min(6, uiScale));
         if (settingsVersion < 1) {            // одноразовый перенос: старое значение по умолчанию (true) больше не навязываем
             useGameVolume = false;
             settingsVersion = 1;

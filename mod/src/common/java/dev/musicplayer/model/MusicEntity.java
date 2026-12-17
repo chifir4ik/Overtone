@@ -11,5 +11,10 @@ public record MusicEntity(Kind kind, String id, String title, String subtitle, S
     /** Служебная строка «Мои плейлисты» в списке плейлистов: название подставляется из языковых файлов. */
     public static final MusicEntity MINE = new MusicEntity(Kind.PLAYLIST, "mine", "", "", null);
 
+    /** Строка «Новый плейлист» над своими плейлистами из файлов. */
+    public static final MusicEntity NEW = new MusicEntity(Kind.PLAYLIST, "new", "", "", null);
+
+    public boolean isNew() { return this == NEW; }
+
     public boolean isMine() { return this == MINE; }
 }

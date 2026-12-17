@@ -14,14 +14,16 @@ public final class MusicPlayerMod {
     /** ID остаётся прежним, чтобы не потерять конфиги, кэш и настройки клавиш пользователей. */
     public static final String MOD_ID = "musicplayer";
     public static final String NAME = "Overtone";
-    public static final String AUTHORS = "chifir4ik, PabJlo";
-    public static final org.slf4j.Logger LOGGER = org.slf4j.LoggerFactory.getLogger(NAME);
+    public static final String AUTHORS = "chifir4ik, PabJlo, qweowix";
+    public static final dev.musicplayer.util.Log LOGGER = new dev.musicplayer.util.Log(org.slf4j.LoggerFactory.getLogger(NAME));
 
     public static void init(Path configDir, Path gameDir) {
         Env.init(configDir, gameDir);
         LOGGER.info("{} by {}", NAME, AUTHORS);
+        dev.musicplayer.config.TokenStore.dropOldKeys();
         HudConfig.get();
         Hotkeys.create();
+        dev.musicplayer.provider.YtDlp.updateAsync();
         dev.musicplayer.discord.DiscordPresence.start();
     }
 

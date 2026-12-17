@@ -156,6 +156,25 @@ public final class LocalLibrary {
         return e == null ? null : Path.of(e.path);
     }
 
+    /** Трек по id или null, если его файла сейчас нет в библиотеке. */
+    public Track track(String id) {
+        ensureLoaded();
+        Entry e = byId.get(id);
+        return e == null ? null : toTrack(e);
+    }
+
+    /** id всех песен из файлов и папок. Считается по пути, поэтому ждать индексацию не нужно. */
+    public List<String> idsOf(List<Path> paths) {
+        ensureLoaded();
+        List<String> out = new ArrayList<>();
+        for (Path p : paths) {
+            Set<Path> files = new java.util.TreeSet<>();
+            walk(p.toAbsolutePath().normalize(), files);
+            for (Path f : files) try { out.add(idOf(f)); } catch (Exception ignored) { }
+        }
+        return out;
+    }
+
     public List<Track> search(String query) {
         ensureLoaded();
         String[] words = normalize(query == null ? "" : query).split(" ");
@@ -265,22 +284,26 @@ public final class LocalLibrary {
         Set<Path> out = new java.util.LinkedHashSet<>();
         for (Path root : roots) {
             if (out.size() >= MAX_FILES) break;
-            if (Files.isRegularFile(root)) { if (isSupported(root) && !excluded.contains(root.toString())) out.add(root); continue; }
-            if (!Files.isDirectory(root)) continue;
-            try {
-                Files.walkFileTree(root, Set.<FileVisitOption>of(), MAX_DEPTH, new SimpleFileVisitor<>() {
-                    @Override public FileVisitResult visitFile(Path f, BasicFileAttributes a) {
-                        Path abs = f.toAbsolutePath().normalize();
-                        if (a.isRegularFile() && isSupported(f) && !excluded.contains(abs.toString())) out.add(abs);
-                        return out.size() >= MAX_FILES ? FileVisitResult.TERMINATE : FileVisitResult.CONTINUE;
-                    }
-                    @Override public FileVisitResult visitFileFailed(Path f, IOException e) { return FileVisitResult.CONTINUE; }
-                });
-            } catch (IOException ignored) {
-                // недоступная папка (например, отключённый диск) просто пропускается
-            }
+            walk(root, out);
         }
         return new ArrayList<>(out);
+    }
+
+    private void walk(Path root, Set<Path> out) {
+        if (Files.isRegularFile(root)) { if (isSupported(root) && !excluded.contains(root.toString())) out.add(root); return; }
+        if (!Files.isDirectory(root)) return;
+        try {
+            Files.walkFileTree(root, Set.<FileVisitOption>of(), MAX_DEPTH, new SimpleFileVisitor<>() {
+                @Override public FileVisitResult visitFile(Path f, BasicFileAttributes a) {
+                    Path abs = f.toAbsolutePath().normalize();
+                    if (a.isRegularFile() && isSupported(f) && !excluded.contains(abs.toString())) out.add(abs);
+                    return out.size() >= MAX_FILES ? FileVisitResult.TERMINATE : FileVisitResult.CONTINUE;
+                }
+                @Override public FileVisitResult visitFileFailed(Path f, IOException e) { return FileVisitResult.CONTINUE; }
+            });
+        } catch (IOException ignored) {
+            // недоступная папка (например, отключённый диск) просто пропускается
+        }
     }
 
     private Entry entryFor(Path f) {

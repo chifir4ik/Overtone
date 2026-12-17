@@ -26,7 +26,7 @@ final class TtmlParser {
 
     private TtmlParser() {}
 
-    private record Piece(long ms, String text, boolean spaceBefore) {}
+    record Piece(long ms, String text, boolean spaceBefore) {}
 
     static List<LyricLine> parse(String xml) {
         List<LyricLine> out = new ArrayList<>();
@@ -40,10 +40,15 @@ final class TtmlParser {
                 f.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
             }
             Document doc = f.newDocumentBuilder().parse(new InputSource(new StringReader(xml)));
+            java.util.Map<String, Integer> voices = agents(doc);
             NodeList ps = doc.getElementsByTagNameNS("*", "p");
             for (int i = 0; i < ps.getLength(); i++) {
-                LyricLine l = line((Element) ps.item(i), legacy);
-                if (l != null) out.add(l);
+                Element p = (Element) ps.item(i);
+                LyricLine l = line(p, legacy);
+                if (l == null) continue;
+                String agent = p.getAttributeNS(TTM, "agent");
+                int v = agent.isEmpty() ? LyricLine.MAIN : voices.getOrDefault(agent, guess(agent));
+                out.add(v == LyricLine.MAIN ? l : l.withSinger(v));
             }
         } catch (Exception e) {
             return List.of();
@@ -52,15 +57,49 @@ final class TtmlParser {
         return out;
     }
 
+    /**
+     * Голоса из заголовка: {@code <ttm:agent type="person" xml:id="v1"/>}. Первый человек — основной голос, второй —
+     * второй голос дуэта, дальше по очереди; группа ({@code type="group"}) — все вместе.
+     */
+    private static java.util.Map<String, Integer> agents(Document doc) {
+        java.util.Map<String, Integer> out = new java.util.HashMap<>();
+        NodeList list = doc.getElementsByTagNameNS(TTM, "agent");
+        int people = 0;
+        for (int i = 0; i < list.getLength(); i++) {
+            Element a = (Element) list.item(i);
+            String id = a.getAttributeNS("http://www.w3.org/XML/1998/namespace", "id");
+            if (id.isEmpty()) id = a.getAttribute("xml:id");
+            if (id.isEmpty()) continue;
+            if ("group".equals(a.getAttribute("type"))) out.put(id, LyricLine.BOTH);
+            else out.put(id, people++ % 2 == 0 ? LyricLine.MAIN : LyricLine.SECOND);
+        }
+        return out;
+    }
+
+    /** Голос без описания в заголовке: v1, v2, v1000 — как в AMLL. */
+    private static int guess(String agent) {
+        String d = agent.replaceAll("\\D", "");
+        if (d.isEmpty() || d.length() > 6) return LyricLine.MAIN;
+        return LrcParser.voice(Integer.parseInt(d));
+    }
+
     private static LyricLine line(Element p, boolean legacy) {
         long begin = time(p.getAttribute("begin"));
-        List<Piece> pieces = new ArrayList<>();
-        walk(p, pieces, new boolean[1], begin);
+        List<Piece> pieces = new ArrayList<>(), bgPieces = new ArrayList<>();
+        walk(p, pieces, bgPieces, new boolean[1], begin);
 
+        LyricLine bg = bgPieces.isEmpty() ? null : build(bgPieces, -1, legacy);
         if (pieces.isEmpty()) {
             String text = ownText(p);
-            return begin < 0 || text.isEmpty() ? null : new LyricLine(begin, text);
+            if (begin < 0 || text.isEmpty()) return bg == null ? null : bg;
+            return new LyricLine(begin, text).withBg(bg);
         }
+        LyricLine main = build(pieces, begin, legacy);
+        return bg == null ? main : main.withBg(bg);
+    }
+
+    /** Кусочки (слоги) → строка со словами; begin &lt; 0 — взять из первого кусочка. Этим же собирает строки KuGou и NetEase. */
+    static LyricLine build(List<Piece> pieces, long begin, boolean legacy) {
         pieces.sort(Comparator.comparingLong(Piece::ms));
         if (begin < 0) begin = pieces.get(0).ms();
         if (legacy) pieces = spaced(pieces);
@@ -89,8 +128,11 @@ final class TtmlParser {
         return new LyricLine(begin, text.toString(), words);
     }
 
-    /** Переводы и транслитерацию пропускаем, вложенные span (фоновые голоса) разворачиваем. */
-    private static void walk(Node parent, List<Piece> out, boolean[] gap, long fallback) {
+    /**
+     * Переводы и транслитерацию пропускаем. Бэк-вокал (role="x-bg") собирается отдельно в bg, если он передан,
+     * остальные вложенные span разворачиваем.
+     */
+    private static void walk(Node parent, List<Piece> out, List<Piece> bg, boolean[] gap, long fallback) {
         for (Node c = parent.getFirstChild(); c != null; c = c.getNextSibling()) {
             if (c.getNodeType() == Node.TEXT_NODE) {
                 if (c.getTextContent().isBlank()) gap[0] = true;
@@ -99,26 +141,36 @@ final class TtmlParser {
             if (!(c instanceof Element e)) continue;
             String role = e.getAttributeNS(TTM, "role");
             if (role.equals("x-translation") || role.equals("x-roman")) continue;
+            if (role.equals("x-bg") && bg != null) {
+                if (hasChildElements(e)) walk(e, bg, null, new boolean[1], fallback);
+                else leaf(e, bg, new boolean[1], fallback);
+                gap[0] = true;
+                continue;
+            }
             if (hasChildElements(e)) {
                 gap[0] = true;
-                walk(e, out, gap, fallback);
+                walk(e, out, bg, gap, fallback);
                 gap[0] = true;
                 continue;
             }
-            String s = e.getTextContent();
-            if (s.isBlank()) {
-                gap[0] = true;
-                continue;
-            }
-            long t = time(e.getAttribute("begin"));
-            if (t < 0) t = fallback;
-            boolean space = gap[0] || Character.isWhitespace(s.charAt(0));
-            for (String part : s.strip().split("\\s+")) {
-                out.add(new Piece(t, part, space));
-                space = true;
-            }
-            gap[0] = Character.isWhitespace(s.charAt(s.length() - 1));
+            leaf(e, out, gap, fallback);
         }
+    }
+
+    private static void leaf(Element e, List<Piece> out, boolean[] gap, long fallback) {
+        String s = e.getTextContent();
+        if (s.isBlank()) {
+            gap[0] = true;
+            return;
+        }
+        long t = time(e.getAttribute("begin"));
+        if (t < 0) t = fallback;
+        boolean space = gap[0] || Character.isWhitespace(s.charAt(0));
+        for (String part : s.strip().split("\\s+")) {
+            out.add(new Piece(t, part, space));
+            space = true;
+        }
+        gap[0] = Character.isWhitespace(s.charAt(s.length() - 1));
     }
 
     /** Для старых файлов без пробелов: ставим их сами, кроме апострофов и знаков препинания. */

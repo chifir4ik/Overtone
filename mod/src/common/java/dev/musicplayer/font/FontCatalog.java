@@ -131,7 +131,9 @@ public final class FontCatalog {
             f.seek(base);
             f.readFully(dir);
             int tag = (int) u32(dir, 0);
-            boolean ok = tag == 0x00010000 || tag == 0x4F54544F /* OTTO */ || tag == 0x74727565 /* true */;
+            // игра (провайдер ttf) принимает только TrueType-контуры: OTF с CFF (тег OTTO) она отвергает целиком,
+            // и в игре остаётся обычный шрифт, хотя в каталоге он выглядел рабочим
+            boolean ok = tag == 0x00010000 || tag == 0x74727565 /* true */;
             if (!ok) return null;
             int numTables = u16(dir, 4);
             if (numTables <= 0 || numTables > 200) return null;
@@ -151,7 +153,7 @@ public final class FontCatalog {
             }
             if (cmap == null) return null;
             boolean latin = hasGlyph(cmap, 'A') && hasGlyph(cmap, 'a');
-            boolean cyr = hasGlyph(cmap, 0x0410) && hasGlyph(cmap, 0x0430) && hasGlyph(cmap, 0x0451);
+            boolean cyr = fullCyrillic(cmap);
             if (!latin && !cyr) return null;   // значки и символы подписью не нужны
             String family = name == null ? "" : pickName(name, 16, 1);
             String style = name == null ? "" : pickName(name, 17, 2);
@@ -196,6 +198,12 @@ public final class FontCatalog {
             }
         }
         return best;
+    }
+
+    /** Весь русский алфавит, а не пара букв: иначе шрифт с неполной кириллицей помечался «RU», а в игре часть букв шла обычным шрифтом. */
+    static boolean fullCyrillic(byte[] cmap) {
+        for (int cp = 0x0410; cp <= 0x044F; cp++) if (!hasGlyph(cmap, cp)) return false;
+        return hasGlyph(cmap, 0x0401) && hasGlyph(cmap, 0x0451);
     }
 
     static boolean hasGlyph(byte[] cmap, int cp) {

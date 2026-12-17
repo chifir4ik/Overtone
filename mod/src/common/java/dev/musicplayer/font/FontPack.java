@@ -72,6 +72,8 @@ public final class FontPack {
     }
 
     private static void write(FontCatalog.Entry entry, Params p) throws IOException {
+        MusicPlayerMod.LOGGER.info("Lyrics font: {} ({}), cyrillic={}, size={}, oversample={}", entry.title(),
+                entry.file().getFileName(), entry.cyrillic(), p.size(), p.oversample());
         Path dir = packDir();
         Path fontDir = dir.resolve("assets").resolve(MusicPlayerMod.MOD_ID).resolve("font");
         Files.createDirectories(fontDir);

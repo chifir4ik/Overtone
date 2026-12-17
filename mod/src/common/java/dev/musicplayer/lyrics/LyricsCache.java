@@ -50,33 +50,58 @@ final class LyricsCache {
 
     static void markMissing(Track t) { MISSING.put(key(t), System.currentTimeMillis()); }
 
-    /** null — в кэше нет или запись устарела. */
+    static void clearMissing() { MISSING.clear(); }
+
+    /** Пусто — в кэше нет или запись устарела. */
     static List<LyricLine> get(Track t) {
         Path f = file(t);
-        if (!Files.isRegularFile(f)) return null;
+        if (!Files.isRegularFile(f)) return List.of();
         try {
             JsonObject o = JsonParser.parseString(Files.readString(f, StandardCharsets.UTF_8)).getAsJsonObject();
+            if (o.has("credit")) return List.of();   // тексты убранного Spicy Lyrics: их нельзя показывать без подписи
             boolean synced = o.get("synced").getAsBoolean();
-            if (System.currentTimeMillis() - o.get("at").getAsLong() > (synced ? SYNCED_TTL_MS : PLAIN_TTL_MS)) return null;
+            if (System.currentTimeMillis() - o.get("at").getAsLong() > (synced ? SYNCED_TTL_MS : PLAIN_TTL_MS)) return List.of();
             List<LyricLine> lines = new ArrayList<>();
-            for (JsonElement e : o.getAsJsonArray("lines")) {
-                JsonObject l = e.getAsJsonObject();
-                long time = synced ? l.get("t").getAsLong() : LyricLine.UNSYNCED;
-                List<LyricLine.Word> words = null;
-                if (l.has("w")) {
-                    words = new ArrayList<>();
-                    for (JsonElement we : l.getAsJsonArray("w")) {
-                        JsonArray w = we.getAsJsonArray();
-                        words.add(new LyricLine.Word(w.get(0).getAsLong(), w.get(1).getAsString()));
-                    }
-                }
-                lines.add(new LyricLine(time, l.get("s").getAsString(), words));
-            }
-            return lines.isEmpty() ? null : lines;
+            for (JsonElement e : o.getAsJsonArray("lines")) lines.add(fromJson(e.getAsJsonObject(), synced));
+            return lines;
         } catch (IOException | RuntimeException e) {
             MusicPlayerMod.LOGGER.debug("Lyrics cache entry unreadable: {}", e.getMessage());
-            return null;
+            return List.of();
         }
+    }
+
+    private static LyricLine fromJson(JsonObject l, boolean synced) {
+        long time = synced && l.has("t") ? l.get("t").getAsLong() : LyricLine.UNSYNCED;
+        List<LyricLine.Word> words = null;
+        if (l.has("w")) {
+            words = new ArrayList<>();
+            for (JsonElement we : l.getAsJsonArray("w")) {
+                JsonArray w = we.getAsJsonArray();
+                words.add(new LyricLine.Word(w.get(0).getAsLong(), w.get(1).getAsString()));
+            }
+        }
+        int singer = l.has("v") ? l.get("v").getAsInt() : LyricLine.MAIN;
+        LyricLine bg = l.has("bg") ? fromJson(l.getAsJsonObject("bg"), synced) : null;
+        return new LyricLine(time, l.get("s").getAsString(), words, singer, bg);
+    }
+
+    private static JsonObject toJson(LyricLine l, boolean synced) {
+        JsonObject j = new JsonObject();
+        if (synced) j.addProperty("t", l.timeMs());
+        j.addProperty("s", l.text());
+        if (l.hasWordTimings()) {
+            JsonArray w = new JsonArray();
+            for (LyricLine.Word word : l.words()) {
+                JsonArray p = new JsonArray();
+                p.add(word.timeMs());
+                p.add(word.text());
+                w.add(p);
+            }
+            j.add("w", w);
+        }
+        if (l.singer() != LyricLine.MAIN) j.addProperty("v", l.singer());
+        if (l.hasBg()) j.add("bg", toJson(l.bg(), synced));
+        return j;
     }
 
     static void put(Track t, List<LyricLine> lines) {
@@ -87,22 +112,7 @@ final class LyricsCache {
         o.addProperty("at", System.currentTimeMillis());
         o.addProperty("synced", synced);
         JsonArray arr = new JsonArray();
-        for (LyricLine l : lines) {
-            JsonObject j = new JsonObject();
-            if (synced) j.addProperty("t", l.timeMs());
-            j.addProperty("s", l.text());
-            if (l.hasWordTimings()) {
-                JsonArray w = new JsonArray();
-                for (LyricLine.Word word : l.words()) {
-                    JsonArray p = new JsonArray();
-                    p.add(word.timeMs());
-                    p.add(word.text());
-                    w.add(p);
-                }
-                j.add("w", w);
-            }
-            arr.add(j);
-        }
+        for (LyricLine l : lines) arr.add(toJson(l, synced));
         o.add("lines", arr);
         try {
             Files.createDirectories(dir());

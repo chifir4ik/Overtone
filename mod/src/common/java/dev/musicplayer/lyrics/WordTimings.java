@@ -11,9 +11,11 @@ public final class WordTimings {
     public final long[] start, end;
     /** true — тайминги настоящие (из тегов слов), false — оценка по длине слов. */
     public final boolean real;
+    /** Свой цвет слова из редактора (RGB) или -1. */
+    public final int[] colors;
 
-    private WordTimings(String[] words, long[] start, long[] end, boolean real) {
-        this.words = words; this.start = start; this.end = end; this.real = real;
+    private WordTimings(String[] words, long[] start, long[] end, boolean real, int[] colors) {
+        this.words = words; this.start = start; this.end = end; this.real = real; this.colors = colors;
     }
 
     public static WordTimings of(LyricLine line, LyricLine next) {
@@ -25,13 +27,15 @@ public final class WordTimings {
             int n = src.size();
             String[] w = new String[n];
             long[] s = new long[n], e = new long[n];
+            int[] c = new int[n];
             for (int i = 0; i < n; i++) {
                 w[i] = src.get(i).text();
+                c[i] = src.get(i).color();
                 s[i] = src.get(i).timeMs();
                 long end = i + 1 < n ? src.get(i + 1).timeMs() : Math.min(line.timeMs() + nextGap - 100, s[i] + 1500);
                 e[i] = Math.max(s[i] + 140, end);
             }
-            return new WordTimings(w, s, e, true);
+            return new WordTimings(w, s, e, true, c);
         }
 
         String t = line.text().trim();
@@ -48,6 +52,8 @@ public final class WordTimings {
             e[i] = s[i] + Math.max(140, usable * len / chars);
             before += len;
         }
-        return new WordTimings(parts, s, e, false);
+        int[] none = new int[parts.length];
+        java.util.Arrays.fill(none, -1);
+        return new WordTimings(parts, s, e, false, none);
     }
 }

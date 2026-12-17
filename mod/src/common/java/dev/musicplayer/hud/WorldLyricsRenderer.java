@@ -151,6 +151,7 @@ public final class WorldLyricsRenderer {
          for (int i = 0; i < src.size(); i++) {
             WorldLyricsRenderer.Word w = new WorldLyricsRenderer.Word();
             w.text = src.get(i).text();
+            w.color = src.get(i).color();
             w.startRel = Math.max(0L, src.get(i).timeMs() - line.timeMs());
             long end = i + 1 < src.size() ? src.get(i + 1).timeMs() - line.timeMs() : Math.min(nextGap - 100L, w.startRel + 1500L);
             w.durRel = Math.max(140L, Math.min(2500L, end - w.startRel));
@@ -178,8 +179,39 @@ public final class WorldLyricsRenderer {
          }
       }
 
+      if (line.hasBg()) addBack(g, line, nextGap);
       finish(g, font);
       return g;
+   }
+
+   /** Бэк-вокал летит вместе со строкой, своими таймингами (если они есть) и тише основного голоса. */
+   private static void addBack(WorldLyricsRenderer.Group g, LyricLine line, long nextGap) {
+      LyricLine bg = line.bg();
+      if (bg.hasWordTimings()) {
+         List<LyricLine.Word> src = bg.words();
+         for (int i = 0; i < src.size(); i++) {
+            WorldLyricsRenderer.Word w = new WorldLyricsRenderer.Word();
+            w.text = src.get(i).text();
+            w.color = src.get(i).color();
+            w.back = true;
+            w.startRel = Math.max(0L, src.get(i).timeMs() - line.timeMs());
+            long end = i + 1 < src.size() ? src.get(i + 1).timeMs() - line.timeMs() : Math.min(nextGap - 100L, w.startRel + 1500L);
+            w.durRel = Math.max(140L, Math.min(2500L, end - w.startRel));
+            g.words.add(w);
+         }
+         return;
+      }
+      long t = Math.max(0L, bg.timeMs() == Long.MAX_VALUE ? 0L : bg.timeMs() - line.timeMs());
+      for (String p : bg.text().trim().split("\\s+")) {
+         if (p.isEmpty()) continue;
+         WorldLyricsRenderer.Word w = new WorldLyricsRenderer.Word();
+         w.text = p;
+         w.back = true;
+         w.startRel = t;
+         w.durRel = 300L;
+         g.words.add(w);
+         t += 300L;
+      }
    }
 
    private static void finish(WorldLyricsRenderer.Group g, Font font) {
@@ -610,7 +642,8 @@ public final class WorldLyricsRenderer {
                   if (!letters) {
                      float p = clamp01((float)tw * speed / 380.0F);
                      float cx = baseX + w.w / 2.0F;
-                     int rgb = color(cfg, g, cx, glyphIndex, sungNow, wall);
+                     int rgb = w.color >= 0 ? own(w.color, sungNow) : color(cfg, g, cx, glyphIndex, sungNow, wall);
+                     if (w.back) rgb = lerpRgb(rgb, 9079446, 0.45F);
                      drawPiece(pose, out, cfg, w.seq, w.w, cx, baseY + bob * easeOutCubic(p), 0.0F, p, w, i, g.index, wall, pulse, rgb, fade, sungNow);
                      glyphIndex += w.glyphs.size();
                   } else {
@@ -624,7 +657,8 @@ public final class WorldLyricsRenderer {
                            boolean lit = sungNow && j < Math.ceil(sweep * n);
                            float cx = baseX + gl.x;
                            float letterBob = (float)Math.sin(wall * 2.2 + g.index * 1.3 + i * 0.7 + j * 0.25) * 1.3F * bounce;
-                           int rgb = color(cfg, g, cx, glyphIndex + j, lit, wall);
+                           int rgb = w.color >= 0 ? own(w.color, lit) : color(cfg, g, cx, glyphIndex + j, lit, wall);
+                           if (w.back) rgb = lerpRgb(rgb, 9079446, 0.45F);
                            drawPiece(pose, out, cfg, gl.seq, gl.w, cx, baseY + letterBob * easeOutCubic(p), 0.0F, p, w, j, g.index * 31 + i, wall, pulse, rgb, fade, lit);
                         }
                      }
@@ -775,7 +809,8 @@ public final class WorldLyricsRenderer {
                d.y = g.py - ly * s;
                d.z = g.pz - sin * lx * s;
                d.yaw = face;
-               d.rgb = color(cfg, g, lx, glyphIndex++, false, wall);
+               d.rgb = w.color >= 0 ? w.color : color(cfg, g, lx, glyphIndex, false, wall);
+               glyphIndex++;
                d.restYaw = face + (rnd.nextFloat() - 0.5F) * 0.9F;
                d.ground = level == null ? d.y - 64.0 : groundBelow(level, d.x, d.y, d.z);
                switch (d.mode) {
@@ -992,6 +1027,11 @@ public final class WorldLyricsRenderer {
       }
    }
 
+   /** Слово, покрашенное в редакторе: своим цветом, а пока его поют — чуть светлее. */
+   private static int own(int rgb, boolean lit) {
+      return lit ? lerpRgb(rgb, 16777215, 0.35F) : rgb;
+   }
+
    private static int color(HudConfig cfg, WorldLyricsRenderer.Group g, float x, int index, boolean lit, double wall) {
       int a = cfg.worldAccent.rgb;
       return switch (cfg.worldColor) {
@@ -1145,6 +1185,10 @@ public final class WorldLyricsRenderer {
 
    private static final class Word {
       String text;
+      /** Свой цвет слова из редактора текста (RGB) или -1. */
+      int color = -1;
+      /** Слово бэк-вокала: рисуется приглушённым. */
+      boolean back;
       FormattedCharSequence seq;
       List<WorldLyricsRenderer.Glyph> glyphs = List.of();
       long startRel;

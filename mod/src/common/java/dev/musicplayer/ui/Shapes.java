@@ -72,6 +72,93 @@ public final class Shapes {
         nine(g, m, x, y, w, h, argb, false);
     }
 
+    /**
+     * Вертикальный градиент в скруглённом прямоугольнике: полосы по 2 px, у скруглённых углов полоса короче
+     * (по той же окружности, что и у {@link #fill}). Для фонов окон в стилях Aero, «Жидкое стекло», «Закат».
+     */
+    public static void vgrad(Canvas g, int x, int y, int w, int h, int r, int top, int bottom) {
+        if (w <= 0 || h <= 0) return;
+        r = Math.max(0, Math.min(Math.min(r, MAX_R), Math.min(w, h) / 2));
+        for (int row = 0; row < h; row += 2) {
+            int end = Math.min(h, row + 2);
+            int in = inset(r, row, h);
+            float t = h <= 2 ? 0f : row / (float) (h - 2);
+            int c = lerpArgb(top, bottom, t);
+            if ((c >>> 24) != 0) g.fill(x + in, y + row, x + w - in, y + end, c);
+        }
+    }
+
+    /** Отступ строки row от края в фигуре со скруглением r (0 в прямой части). */
+    static int inset(int r, int row, int h) {
+        int d = row < r ? r - row : row >= h - r ? row - (h - r) + 1 : 0;
+        if (d <= 0) return 0;
+        double k = r - 0.35;
+        double dy = d - 0.5;
+        return (int) Math.ceil(r - Math.sqrt(Math.max(0, k * k - dy * dy)) - 0.5);
+    }
+
+    /** Круг строками: для пузырей, солнца, винила. */
+    public static void disc(Canvas g, float cx, float cy, float r, int argb) {
+        if (r <= 0.5f || (argb >>> 24) == 0) return;
+        int top = Math.round(cy - r), bot = Math.round(cy + r);
+        for (int yy = top; yy < bot; yy++) {
+            float dy = yy + 0.5f - cy;
+            float half = (float) Math.sqrt(Math.max(0, r * r - dy * dy));
+            int a = Math.round(cx - half), b = Math.round(cx + half);
+            if (b > a) g.fill(a, yy, b, yy + 1, argb);
+        }
+    }
+
+    /** Кольцо толщиной th (снаружи радиус r). */
+    public static void circleRing(Canvas g, float cx, float cy, float r, float th, int argb) {
+        if (r <= 0.5f || (argb >>> 24) == 0) return;
+        float ri = Math.max(0, r - th);
+        int top = Math.round(cy - r), bot = Math.round(cy + r);
+        for (int yy = top; yy < bot; yy++) {
+            float dy = yy + 0.5f - cy;
+            float ho = (float) Math.sqrt(Math.max(0, r * r - dy * dy));
+            float hi = Math.abs(dy) < ri ? (float) Math.sqrt(ri * ri - dy * dy) : 0f;
+            int a = Math.round(cx - ho), b = Math.round(cx - hi), c = Math.round(cx + hi), d = Math.round(cx + ho);
+            if (hi <= 0f) { if (d > a) g.fill(a, yy, d, yy + 1, argb); continue; }
+            if (b > a) g.fill(a, yy, b, yy + 1, argb);
+            if (d > c) g.fill(c, yy, d, yy + 1, argb);
+        }
+    }
+
+    /** Прямоугольник со срезанными углами (слева сверху и справа снизу), как панели в киберпанке. */
+    public static void chamfer(Canvas g, int x, int y, int w, int h, int cut, int argb) {
+        if (w <= 0 || h <= 0 || (argb >>> 24) == 0) return;
+        cut = Math.max(0, Math.min(cut, Math.min(w, h) / 2));
+        for (int i = 0; i < cut; i++) {
+            g.fill(x + cut - i, y + i, x + w, y + i + 1, argb);
+            g.fill(x, y + h - 1 - i, x + w - cut + i, y + h - i, argb);
+        }
+        g.fill(x, y + cut, x + w, y + h - cut, argb);
+    }
+
+    /** Рамка той же фигуры, что и {@link #chamfer}. */
+    public static void chamferRing(Canvas g, int x, int y, int w, int h, int cut, int argb) {
+        if (w <= 0 || h <= 0 || (argb >>> 24) == 0) return;
+        cut = Math.max(0, Math.min(cut, Math.min(w, h) / 2));
+        g.fill(x + cut, y, x + w, y + 1, argb);
+        g.fill(x, y + h - 1, x + w - cut, y + h, argb);
+        g.fill(x, y + cut, x + 1, y + h, argb);
+        g.fill(x + w - 1, y, x + w, y + h - cut, argb);
+        for (int i = 1; i < cut; i++) {
+            g.fill(x + cut - i, y + i, x + cut - i + 1, y + i + 1, argb);
+            g.fill(x + w - cut + i - 1, y + h - 1 - i, x + w - cut + i, y + h - i, argb);
+        }
+    }
+
+    public static int lerpArgb(int a, int b, float t) {
+        t = Math.max(0f, Math.min(1f, t));
+        int aa = a >>> 24, ba = b >>> 24;
+        int r = Math.round(((a >> 16) & 0xFF) + (((b >> 16) & 0xFF) - ((a >> 16) & 0xFF)) * t);
+        int gg = Math.round(((a >> 8) & 0xFF) + (((b >> 8) & 0xFF) - ((a >> 8) & 0xFF)) * t);
+        int bb = Math.round((a & 0xFF) + ((b & 0xFF) - (a & 0xFF)) * t);
+        return (Math.round(aa + (ba - aa) * t) << 24) | (r << 16) | (gg << 8) | bb;
+    }
+
     /** Жёсткая тень, сдвинутая вниз: так тени рисует сама игра (у текста, у предметов). */
     public static void shadow(Canvas g, int x, int y, int w, int h, int r, int drop, int argb) {
         fill(g, x, y + drop, w, h, r, argb);

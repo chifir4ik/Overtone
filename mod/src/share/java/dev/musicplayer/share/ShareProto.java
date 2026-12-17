@@ -217,7 +217,10 @@ public final class ShareProto {
 
     /** Обложки грузим только с известных CDN площадок: чужая ссылка не должна заставлять клиент куда-то ходить. */
     private static final String[] COVER_HOSTS = {"avatars.yandex.net", "i.scdn.co", "mosaic.scdn.co"};
-    private static final String[] COVER_SUFFIXES = {".sndcdn.com", ".spotifycdn.com"};
+    private static final String[] COVER_SUFFIXES = {".sndcdn.com", ".spotifycdn.com",
+            ".ytimg.com", ".googleusercontent.com",   // YouTube Music
+            ".mzstatic.com",                           // Apple Music
+            ".dzcdn.net"};                             // Deezer
 
     static String cleanCover(String url) {
         String u = str(url, 300);

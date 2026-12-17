@@ -251,11 +251,17 @@ public final class LyricsRenderer {
     }
 
     /** Строка по буквам с выбранной анимацией появления; t — миллисекунды с момента, когда строка стала текущей. */
-    private static void lettersIn(Canvas c, HudConfig cfg, String line, int x, int y, int rgb, float a, float t, int before) {
-        int j = before;
+    private static void lettersIn(Canvas c, HudConfig cfg, String line, int x, int y, int rgb, float a, float t, int before,
+                                  int[] colors, int firstWord) {
+        int j = before, wi = firstWord - 1;
+        boolean inWord = false;
+        int base = rgb;
         for (int i = 0; i < line.length(); j++) {
             int cp = line.codePointAt(i);
             String ch = new String(Character.toChars(cp));
+            if (Character.isWhitespace(cp)) inWord = false;
+            else if (!inWord) { inWord = true; wi++; }
+            rgb = colors != null && wi >= 0 && wi < colors.length && colors[wi] >= 0 ? colors[wi] : base;
             int w = c.textWidth(ch);
             float p = Math.max(0f, Math.min(1f, (t - j * cfg.lyricsLetterMs) / 220f));
             if (p > 0f) {
@@ -294,23 +300,27 @@ public final class LyricsRenderer {
      * буква за буквой, а звучащая буква чуть подпрыгивает. Возвращает false, если строка не помещается в ширину —
      * тогда она рисуется обычным способом.
      */
-    private static boolean drawWords(Canvas c, HudConfig cfg, Snapshot s, int li, int x, int ty, int w, int inner, float a) {
+    private static int drawWords(Canvas c, HudConfig cfg, Snapshot s, int li, int x, int ty, int w, int inner, float a,
+                                 int pad, int singer, int extraW) {
         LyricLine next = li + 1 < s.lyrics.size() ? s.lyrics.get(li + 1) : null;
         WordTimings wt = WordTimings.of(s.lyrics.get(li), next);
-        if (wt == null || wt.words.length == 0) return false;
+        if (wt == null || wt.words.length == 0) return -1;
         int space = c.textWidth(" "), total = 0;
         int[] ws = new int[wt.words.length];
         for (int i = 0; i < ws.length; i++) { ws[i] = c.textWidth(wt.words[i]); total += ws[i] + (i > 0 ? space : 0); }
-        if (total > inner) return false;
+        if (total > inner) return -1;
 
         long pos = s.posMs - dev.musicplayer.lyrics.TrackLyrics.totalShift();
         int sung = currentColor(cfg);
         int unsung = Draw.lerpRgb(C_DIM, 0xFFFFFF, 0.6f);
-        int px = x + (w - total) / 2;
+        int px = alignX(x, w, pad, total + extraW, singer);
+        int startX = px;
         for (int i = 0; i < ws.length; i++) {
             float p = Math.max(0f, Math.min(1f, (pos - wt.start[i]) / (float) Math.max(1, wt.end[i] - wt.start[i])));
             String word = wt.words[i];
             int letters = word.codePointCount(0, word.length());
+            int own = wt.colors[i];
+            int sungC = own >= 0 ? own : sung, unsungC = own >= 0 ? Draw.lerpRgb(own, C_DIM, 0.45f) : unsung;
             int lx = px;
             int j = 0;
             for (int k = 0; k < word.length(); j++) {
@@ -319,7 +329,7 @@ public final class LyricsRenderer {
                 float q = Math.max(0f, Math.min(1f, p * letters - j));
                 q = q * q * (3f - 2f * q);
                 float hop = (float) Math.sin(Math.PI * q) * 1.6f;
-                int col = argb(Draw.lerpRgb(unsung, sung, q), a255(a));
+                int col = argb(Draw.lerpRgb(unsungC, sungC, q), a255(a));
                 if (hop > 0.05f) {
                     c.pushMatrix();
                     c.translate(0f, -hop);
@@ -333,7 +343,65 @@ public final class LyricsRenderer {
             }
             px += ws[i] + space;
         }
-        return true;
+        return startX + total;
+    }
+
+    private static List<LyricLine> duetFor;
+    private static boolean duetCached;
+
+    /** Дуэт (есть второй голос) — строки разводятся: основной голос слева, второй справа, «оба» по центру. */
+    private static int singerOf(Snapshot s, int idx) {
+        if (s.lyrics != duetFor) { duetFor = s.lyrics; duetCached = LyricLine.isDuet(s.lyrics); }
+        if (!duetCached || idx < 0 || idx >= s.lyrics.size()) return LyricLine.BOTH;
+        return s.lyrics.get(idx).singer();
+    }
+
+    private static int alignX(int x, int w, int pad, int tw, int singer) {
+        return switch (singer) {
+            case LyricLine.MAIN -> x + pad;
+            case LyricLine.SECOND -> x + w - pad - tw;
+            default -> x + (w - tw) / 2;
+        };
+    }
+
+    /** Бэк-вокал строки или null. */
+    private static String bgOf(Snapshot s, int idx) {
+        if (idx < 0 || idx >= s.lyrics.size() || !s.lyrics.get(idx).hasBg()) return null;
+        return s.lyrics.get(idx).bg().text();
+    }
+
+    /** Свои цвета слов строки (из редактора текста) или null, если строка не покрашена. */
+    private static int[] colorsOf(Snapshot s, int idx) {
+        if (idx < 0 || idx >= s.lyrics.size()) return null;
+        LyricLine l = s.lyrics.get(idx);
+        if (!l.hasColors()) return null;
+        int[] out = new int[l.words().size()];
+        for (int i = 0; i < out.length; i++) out[i] = l.words().get(i).color();
+        return out;
+    }
+
+    private static int words(String s) {
+        String t = s.trim();
+        return t.isEmpty() ? 0 : t.split("\\s+").length;
+    }
+
+    /**
+     * Строка по словам: у покрашенного слова свой цвет, у остальных fallback; dim — насколько всё приглушить
+     * (как у дальних строк караоке).
+     */
+    private static void tokens(Canvas c, String text, int x, int y, int[] colors, int first, int fallback, float dim, int alpha, boolean shadow) {
+        if (colors == null) { c.text(text, x, y, argb(Draw.lerpRgb(fallback, C_DIM, dim), alpha), shadow); return; }
+        String[] parts = text.split(" ", -1);
+        int space = c.textWidth(" "), wi = first;
+        for (String p : parts) {
+            if (!p.isEmpty()) {
+                int own = wi < colors.length && colors[wi] >= 0 ? colors[wi] : fallback;
+                c.text(p, x, y, argb(Draw.lerpRgb(own, C_DIM, dim), alpha), shadow);
+                x += c.textWidth(p);
+                wi++;
+            }
+            x += space;
+        }
     }
 
     private static int currentColor(HudConfig cfg) { return cfg.lyricsAccent ? cfg.accentRgb() : 0xFFFFFF; }
@@ -347,14 +415,18 @@ public final class LyricsRenderer {
         List<String> cur = c.wrap(WidgetRenderer.lyricText(s.lyrics, idx), inner, 2);
         if (cur.isEmpty()) cur = List.of("♪");
         String next = idx + 1 < s.lyrics.size() ? c.trim(WidgetRenderer.lyricText(s.lyrics, idx + 1), inner) : null;
+        String back = bgOf(s, idx);
+        if (back != null) back = c.trim(back, inner);
 
         int textW = 0;
         for (String l : cur) textW = Math.max(textW, c.textWidth(l));
         if (next != null) textW = Math.max(textW, c.textWidth(next));
+        if (back != null) textW = Math.max(textW, c.textWidth(back));
 
         boolean bg = cfg.lyricsBackground > 0;
         int w = bg ? Math.max(textW + pad * 2, Math.min(maxW, 160)) : textW;
-        int rows = cur.size() + (next != null ? 1 : 0);
+        int rows = cur.size() + (next != null ? 1 : 0) + (back != null ? 1 : 0);
+        int ip = bg ? pad : 0, singer = singerOf(s, idx);
         int h = rows * lh - 3 + (bg ? pad * 2 : 0);
 
         int[] o = Draw.begin(c, cfg.lyricsAnchor, cfg.lyricsOffsetX, cfg.lyricsOffsetY, cfg.lyricsScale, w, h, a);
@@ -365,20 +437,28 @@ public final class LyricsRenderer {
         int ty = y + (bg ? pad : 0) + (letters ? 0 : Math.round((1f - f) * 3f));
         float curA = letters ? a : a * (0.35f + 0.65f * f);
         float since = (System.nanoTime() - changedAt) / 1_000_000f;
-        int before = 0;
+        int before = 0, wordAt = 0;
+        int[] colors = colorsOf(s, idx);
         for (String l : cur) {
-            int lx = x + (w - c.textWidth(l)) / 2;
+            int lx = alignX(x, w, ip, c.textWidth(l), singer);
             if (letters) {
-                lettersIn(c, cfg, l, lx, ty, currentColor(cfg), curA, since, before);
+                lettersIn(c, cfg, l, lx, ty, currentColor(cfg), curA, since, before, colors, wordAt);
                 before += l.length();
             } else {
-                c.text(l, lx, ty, argb(currentColor(cfg), a255(curA)), cfg.lyricsShadow);
+                tokens(c, l, lx, ty, colors, wordAt, currentColor(cfg), 0f, a255(curA), cfg.lyricsShadow);
             }
+            wordAt += words(l);
             record(idx, l, lx, ty, currentColor(cfg), a, cfg);
             ty += lh;
         }
+        if (back != null) {
+            // бэк-вокал — тише основной строки, тем же выравниванием
+            int bx = alignX(x, w, ip, c.textWidth(back), singer);
+            c.text(back, bx, ty, argb(Draw.lerpRgb(currentColor(cfg), C_DIM, 0.55f), a255(curA * 0.85f)), cfg.lyricsShadow);
+            ty += lh;
+        }
         if (next != null) {
-            c.text(next, x + (w - c.textWidth(next)) / 2, ty, argb(C_DIM, a255(a * 0.8f)), cfg.lyricsShadow);
+            tokens(c, next, alignX(x, w, ip, c.textWidth(next), singerOf(s, idx + 1)), ty, colorsOf(s, idx + 1), 0, C_DIM, 0.5f, a255(a * 0.8f), cfg.lyricsShadow);
         }
         c.pop();
     }
@@ -415,9 +495,21 @@ public final class LyricsRenderer {
             int color = Draw.lerpRgb(C_DIM, currentColor(cfg), 1f - Math.min(1f, d));
             String t = c.trim(WidgetRenderer.lyricText(s.lyrics, li), inner);
             int ty = y + pad + Math.round((r + shift) * slot);
-            if (!past) record(li, t, x + (w - c.textWidth(t)) / 2, ty, color, a * fade, cfg);
-            if (cfg.lyricsWordKaraoke && li == idx && drawWords(c, cfg, s, li, x, ty, w, inner, a * fade)) continue;
-            c.text(t, x + (w - c.textWidth(t)) / 2, ty, argb(color, a255(a * fade)), cfg.lyricsShadow);
+            int singer = singerOf(s, li);
+            // бэк-вокал — приглушённым хвостом после строки, если влезает
+            String back = bgOf(s, li);
+            int space = c.textWidth(" "), tw = c.textWidth(t);
+            int backW = back != null && tw + space + c.textWidth(back) <= inner ? space + c.textWidth(back) : 0;
+            int tx = alignX(x, w, pad, tw + backW, singer);
+            if (!past) record(li, t, tx, ty, color, a * fade, cfg);
+            int end = cfg.lyricsWordKaraoke && li == idx ? drawWords(c, cfg, s, li, x, ty, w, inner - backW, a * fade, pad, singer, backW) : -1;
+            if (end < 0) {
+                int[] colors = colorsOf(s, li);
+                if (colors == null) c.text(t, tx, ty, argb(color, a255(a * fade)), cfg.lyricsShadow);
+                else tokens(c, t, tx, ty, colors, 0, currentColor(cfg), Math.min(1f, d), a255(a * fade), cfg.lyricsShadow);
+                end = tx + tw;
+            }
+            if (backW > 0) c.text(back, end + space, ty, argb(Draw.lerpRgb(color, C_DIM, 0.55f), a255(a * fade * 0.85f)), cfg.lyricsShadow);
         }
         c.pop();
     }

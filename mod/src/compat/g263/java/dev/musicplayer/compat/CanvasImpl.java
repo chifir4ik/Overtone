@@ -28,13 +28,6 @@ public final class CanvasImpl extends Canvas {
     }
 
     @Override
-    public void text(Font font, FormattedCharSequence value, int x, int y, int argb) {
-        int c = fadedText(argb);
-        if (opacity < 1f && c == 0) return;
-        ctx.text(font, value, x, y, c);
-    }
-
-    @Override
     public void textSeq(Font font, FormattedCharSequence value, int x, int y, int argb, boolean shadow) {
         int c = fadedText(argb);
         if (opacity < 1f && c == 0) return;

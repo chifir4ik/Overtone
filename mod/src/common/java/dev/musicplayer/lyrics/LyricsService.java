@@ -17,7 +17,8 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Источники опрашиваются параллельно: цепочкой один зависший (VPN, блокировки) съедал общий таймаут, и до LRCLIB
- * дело не доходило. Приоритет: площадка, AMLL, LRCLIB, KuGou; без таймкодов — площадка, LRCLIB.
+ * дело не доходило. Приоритет: площадка, AMLL, KuGou и NetEase (включены по умолчанию, у них есть тайминги
+ * слов), LRCLIB, QQ Music (тоже включён по умолчанию, если не выключен); без таймкодов — площадка, LRCLIB.
  */
 public final class LyricsService {
     private static final long SOURCE_TIMEOUT_SECONDS = 20;
@@ -41,6 +42,9 @@ public final class LyricsService {
 
     private LyricsService() {}
 
+    /** Игрок включил ещё один источник: песни, у которых текста «нет», стоит поискать заново. */
+    public static void sourcesChanged() { LyricsCache.clearMissing(); }
+
     static boolean wanted(Track t) { return t.equals(wanted) || t.equals(upcoming); }
 
     public static CompletableFuture<List<LyricLine>> fetch(Track t, MusicProvider source) {
@@ -62,8 +66,8 @@ public final class LyricsService {
         CompletableFuture<List<LyricLine>> running = RUNNING.putIfAbsent(t, mine);
         if (running != null) return running;
         LyricsIo.run(() -> {
-            List<LyricLine> cached = LyricsCache.get(t);
-            return cached != null && !LrcParser.isPaywall(cached) ? cached : List.<LyricLine>of();   // старый кэш с просьбой о подписке не годится
+            List<LyricLine> hit = LyricsCache.get(t);
+            return LrcParser.isPaywall(hit) ? List.<LyricLine>of() : hit;   // старый кэш с просьбой о подписке не годится
         }).thenCompose(cached -> {
             if (!cached.isEmpty()) return done(cached);
             // недавно уже искали и точно ничего нет: повторные попытки не должны снова дёргать сеть
@@ -86,20 +90,14 @@ public final class LyricsService {
         CompletableFuture<List<LyricLine>> platformSynced = guard(source.lyrics(t, true), SOURCE_TIMEOUT_SECONDS);
         synced.add(platformSynced);
         names.put(platformSynced, "platform");
-        if (online && c.amllLyrics) {
-            CompletableFuture<List<LyricLine>> amll = guard(AmllClient.fetch(t), SOURCE_TIMEOUT_SECONDS);
-            synced.add(amll);
-            names.put(amll, "AMLL");
-        }
+        if (online && c.amllLyrics) add(synced, names, "AMLL", AmllClient.fetch(t));
+        if (online && c.kugouLyrics) add(synced, names, "KuGou", KuGouClient.fetch(t));
+        if (online && c.neteaseLyrics) add(synced, names, "NetEase", NetEaseClient.fetch(t));
         CompletableFuture<List<LyricLine>> lrclibRaw = online ? LrcLibClient.fetch(t) : done(List.of());
         CompletableFuture<List<LyricLine>> lrclib = guard(lrclibRaw, LRCLIB_TIMEOUT_SECONDS);
         synced.add(lrclib);
         names.put(lrclib, "LRCLIB");
-        if (online && c.kugouLyrics) {
-            CompletableFuture<List<LyricLine>> kugou = guard(KuGouClient.fetch(t), SOURCE_TIMEOUT_SECONDS);
-            synced.add(kugou);
-            names.put(kugou, "KuGou");
-        }
+        if (online && c.qqLyrics) add(synced, names, "QQ Music", QqMusicClient.fetch(t));
         CompletableFuture<List<LyricLine>> platformPlain = guard(source.lyrics(t, false), SOURCE_TIMEOUT_SECONDS);
         names.put(platformPlain, "platform");
 
@@ -108,7 +106,8 @@ public final class LyricsService {
         long start = System.currentTimeMillis();
         Runnable decide = () -> {
             if (result.isDone()) return;
-            List<LyricLine> best = pick(synced, plain, System.currentTimeMillis() - start >= PREFER_WAIT_MS);
+            long waited = System.currentTimeMillis() - start;
+            List<LyricLine> best = pick(synced, plain, waited >= PREFER_WAIT_MS);
             if (best != null) result.complete(best);
         };
         for (CompletableFuture<List<LyricLine>> f : synced) f.whenComplete((l, e) -> decide.run());
@@ -137,6 +136,13 @@ public final class LyricsService {
                     if (online && lrclibRaw.isDone() && !lrclibRaw.isCompletedExceptionally()) LyricsCache.markMissing(t);
                     return l;
                 });
+    }
+
+    private static void add(List<CompletableFuture<List<LyricLine>>> synced, Map<CompletableFuture<List<LyricLine>>, String> names,
+                            String name, CompletableFuture<List<LyricLine>> f) {
+        CompletableFuture<List<LyricLine>> g = guard(f, SOURCE_TIMEOUT_SECONDS);
+        synced.add(g);
+        names.put(g, name);
     }
 
     /** null — ещё ждём более приоритетные источники. */

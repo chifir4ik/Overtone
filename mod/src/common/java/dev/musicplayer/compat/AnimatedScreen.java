@@ -34,6 +34,13 @@ public abstract class AnimatedScreen extends Screen {
         afterClose = null;
     }
 
+    /** Масштаб окна мода возвращается к игровому, когда окно закрыто (новое окно мода выставит свой в init). */
+    @Override
+    public void removed() {
+        dev.musicplayer.ui.GuiFit.restore();
+        super.removed();
+    }
+
     /** Проигрывает анимацию закрытия и затем выполняет then (обычно открывает родительский экран). */
     protected final void closeAnimated(Runnable then) {
         if (style() == PlayerConfig.WindowAnim.OFF) {
@@ -57,6 +64,14 @@ public abstract class AnimatedScreen extends Screen {
     }
 
     protected final void frame(Canvas c, int mx, int my, float delta) {
+        try {
+            frame0(c, mx, my, delta);
+        } finally {
+            Canvas.uiShadow = true;   // тема окна могла выключить тень; HUD и чужие экраны рисуются с ней
+        }
+    }
+
+    private void frame0(Canvas c, int mx, int my, float delta) {
         PlayerConfig.WindowAnim style = style();
         long now = System.nanoTime();
         if (shownAt == 0) shownAt = now;
@@ -79,6 +94,7 @@ public abstract class AnimatedScreen extends Screen {
 
         if (style == PlayerConfig.WindowAnim.OFF || (in >= 1f && !closing)) {
             draw(c, mx, my, delta);
+            dev.musicplayer.ui.Skin.afterFrame(c);
             return;
         }
 
@@ -129,6 +145,7 @@ public abstract class AnimatedScreen extends Screen {
 
         c.setAlpha(alpha);
         draw(c, mx, my, delta);
+        dev.musicplayer.ui.Skin.afterFrame(c);
         c.setAlpha(1f);
         c.popMatrix();
     }

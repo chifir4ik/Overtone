@@ -9,7 +9,16 @@ import java.util.List;
  * {@link Paint}, поэтому считается и проверяется отдельно. Без аллокаций в кадре; на слабом железе плотность падает сама.
  */
 public final class SnowFx {
-    public interface Paint { void rect(int x, int y, int w, int h, int argb); }
+    public interface Paint {
+        void rect(int x, int y, int w, int h, int argb);
+
+        /**
+         * Готовая картинка size×size (ARGB, key — её постоянное имя) в точке x, y. false — не умеет, тогда рисуется
+         * прямоугольниками. В 26.x каждый прямоугольник интерфейса игра сверяет со всеми уже нарисованными, поэтому
+         * снежок из сотни строк обходился очень дорого (по профилю spark — до 13% кадра).
+         */
+        default boolean sprite(String key, int[] argb, int size, int x, int y) { return false; }
+    }
 
     private static final int CW = 3, MAX_FLAKES = 96, MAX_BALLS = 10, MAX_R = 14;
     private static final float CAP_MAX = 10f;
@@ -54,6 +63,22 @@ public final class SnowFx {
     private int[] pCap;
     private int pW, pH;
     private List<float[]> pBalls;
+
+    // полка над окном (табло казино): там снег лежит выше, на её верхней кромке
+    private int shelfX0, shelfX1, shelfDy;
+
+    /** Полка над верхом окна от x0 до x1, поднятая на dy; null — полки нет. Вызывать каждый кадр до {@link #update}. */
+    public void shelf(int[] s) {
+        if (s == null) { shelfDy = 0; return; }
+        shelfX0 = s[0]; shelfX1 = s[1]; shelfDy = Math.max(0, s[2]);
+    }
+
+    /** Подъём основания снега у столбца: на полке — её высота. */
+    private int lift(int c) {
+        if (shelfDy <= 0) return 0;
+        int cx = x0 + 8 + c * CW;
+        return cx >= shelfX0 + 2 && cx + CW <= shelfX1 - 2 ? shelfDy : 0;
+    }
 
     /** Нажатие мыши берётся из событий окна: опрос кнопки у игры при открытом экране ничего не показывает. */
     public void press(boolean down) { pressed = down; }
@@ -170,7 +195,15 @@ public final class SnowFx {
 
     private int col(float px) { return Math.max(0, Math.min(cols - 1, (int) ((px - x0 - 8) / CW))); }
 
-    private float groundY(float px) { return y0 + 2 - cap[col(px)] * taper[col(px)]; }
+    private float groundY(float px) { int c = col(px); return y0 + 2 - lift(c) - cap[c] * taper[c] * edge(c); }
+
+    /** У краёв полки снег тоньше: шапка сползает с углов табло. */
+    private float edge(int c) {
+        int l = lift(c);
+        if (l == 0) return 1f;
+        boolean nearL = c > 0 && lift(c - 1) != l, nearR = c < cols - 1 && lift(c + 1) != l;
+        return nearL || nearR ? 0.55f : 1f;
+    }
 
     /** Убирает снег вокруг точки; возвращает, сколько убрано (из этого катится ком). */
     private float wipe(float px, float amount, float radius) {
@@ -189,7 +222,8 @@ public final class SnowFx {
     }
 
     private void interact(int mx, int my, boolean down) {
-        boolean inZone = mx >= x0 + 6 && mx < x0 + w - 6 && my >= y0 - 22 && my < y0 + 3;
+        int zb = y0 - lift(col(mx));
+        boolean inZone = mx >= x0 + 6 && mx < x0 + w - 6 && my >= zb - 22 && my < zb + 3;
         float speed = (float) Math.hypot(mx - lastMx, my - lastMy);
         if (!down) {
             if (grabbed != null) drop(grabbed);
@@ -370,26 +404,46 @@ public final class SnowFx {
     }
 
     /** Шапка снега и снежки поверх всего окна. Соседние столбцы одной высоты склеиваются в один прямоугольник. */
+    private int[] hiBuf = new int[0], lfBuf = new int[0];
+
+    /**
+     * Сугроб и снежки. Сугроб рисуется горизонтальными полосами по уровням высоты, а не столбиками: соседние столбцы
+     * одного уровня — одна полоса, поэтому на весь сугроб уходит несколько десятков прямоугольников, а не сотни.
+     */
     public void drawGround(Paint p, int accent) {
-        int base = y0 + 2;
-        int i = 0;
-        while (i < cols) {
-            int hi = Math.round(cap[i] * taper[i]);
-            int j = i + 1;
-            while (j < cols && Math.round(cap[j] * taper[j]) == hi) j++;
-            if (hi > 0) {
-                int rx = x0 + 8 + i * CW, rw = (j - i) * CW;
-                if (quality >= 0.5f) p.rect(rx, base - hi - 1, rw, 1, 0x994A5A7A);   // тонкий контур сверху: виден и на светлом небе
-                p.rect(rx, base - hi, rw, hi, 0xFFF1F6FF);
-                if (quality >= 0.5f) {
-                    p.rect(rx, base - hi, rw, 1, 0xFFFFFFFF);
-                    if (hi > 2) p.rect(rx, base - 1, rw, 1, 0xFFC9D6EE);   // тень у кромки окна
-                }
+        if (hiBuf.length != cols) { hiBuf = new int[cols]; lfBuf = new int[cols]; }
+        int top = 0;
+        for (int i = 0; i < cols; i++) {
+            hiBuf[i] = Math.round(cap[i] * taper[i] * edge(i));
+            lfBuf[i] = lift(i);
+            top = Math.max(top, hiBuf[i]);
+        }
+        if (top > 0) {
+            if (quality >= 0.5f) {
+                levels(p, 1, top + 1, 1, 1, 0x994A5A7A);   // тонкий контур сверху: виден и на светлом небе
+                levels(p, 1, top, 0, 1, 0xFFFFFFFF);       // белая кромка — верхняя строка
+                levels(p, 1, top - 1, -1, 1, 0xFFF1F6FF);  // тело под ней
+                levels(p, 1, 1, 0, 3, 0xFFC9D6EE);         // тень у кромки окна
+            } else {
+                levels(p, 1, top, 0, 1, 0xFFF1F6FF);
             }
-            i = j;
         }
         for (Ball b : balls) drawBall(p, b, accent);
         if (rolling != null) drawBall(p, rolling, accent);
+    }
+
+    /** Уровни from..to: строка base − L у столбцов, где высота ≥ minHi и высота + extra ≥ L; соседние сливаются. */
+    private void levels(Paint p, int from, int to, int extra, int minHi, int color) {
+        for (int level = from; level <= to; level++) {
+            int i = 0;
+            while (i < cols) {
+                if (hiBuf[i] < minHi || hiBuf[i] + extra < level) { i++; continue; }
+                int lf = lfBuf[i], j = i + 1;
+                while (j < cols && hiBuf[j] >= minHi && hiBuf[j] + extra >= level && lfBuf[j] == lf) j++;
+                p.rect(x0 + 8 + i * CW, y0 + 2 - lf - level, (j - i) * CW, 1, color);
+                i = j;
+            }
+        }
     }
 
     private static int[] disc(int r) {
@@ -402,25 +456,56 @@ public final class SnowFx {
         return t;
     }
 
+    private static final int[][] BALL_PX = new int[MAX_R + 2][];
+
+    /** Тело снежка радиуса r картинкой (2r+5)²: контур, снег, тень снизу справа, блик. Центр — в (r+2, r+2). */
+    private static int[] ballPixels(int r) {
+        int[] px = BALL_PX[r];
+        if (px != null) return px;
+        int s = 2 * r + 5, c = r + 2;
+        px = new int[s * s];
+        int[] t = disc(r);
+        for (int dy = -r; dy <= r; dy++) row(px, s, c, c + dy, -(t[dy + r] + 1), 2 * (t[dy + r] + 1) + 1, 0xAA4A5A7A);
+        row(px, s, c, c - r - 1, -1, 3, 0xAA4A5A7A);
+        row(px, s, c, c + r + 1, -1, 3, 0xAA4A5A7A);
+        for (int dy = -r; dy <= r; dy++) {
+            int hw = t[dy + r];
+            row(px, s, c, c + dy, -hw, 2 * hw + 1, 0xFFF4F8FF);
+            if (dy > r / 4) {
+                int dark = Math.max(1, hw * 2 / 3);
+                row(px, s, c, c + dy, hw - dark + 1, dark, 0xFFC8D4EE);
+            }
+        }
+        row(px, s, c, c - r / 2, -r / 2, Math.max(1, r / 3), 0xFFFFFFFF);
+        return BALL_PX[r] = px;
+    }
+
+    private static void row(int[] px, int s, int c, int y, int dx, int w, int argb) {
+        if (y < 0 || y >= s) return;
+        for (int x = Math.max(0, c + dx); x < Math.min(s, c + dx + w); x++) px[y * s + x] = argb;
+    }
+
     private void drawBall(Paint p, Ball b, int accent) {
         int r = Math.max(2, Math.min(MAX_R, Math.round(b.r)));
         int cx = Math.round(b.x), cy = Math.round(b.y);
-        int[] t = disc(r);
-        for (int dy = -r; dy <= r; dy++) {   // контур: чуть больший диск под телом
-            int hw = t[dy + r] + 1;
-            p.rect(cx - hw, cy + dy, 2 * hw + 1, 1, 0xAA4A5A7A);
-        }
-        p.rect(cx - 1, cy - r - 1, 3, 1, 0xAA4A5A7A);
-        p.rect(cx - 1, cy + r + 1, 3, 1, 0xAA4A5A7A);
-        for (int dy = -r; dy <= r; dy++) {
-            int hw = t[dy + r];
-            p.rect(cx - hw, cy + dy, 2 * hw + 1, 1, 0xFFF4F8FF);
-            if (dy > r / 4) {
-                int dark = Math.max(1, hw * 2 / 3);
-                p.rect(cx + hw - dark + 1, cy + dy, dark, 1, 0xFFC8D4EE);
+        if (!p.sprite("snow/ball" + r, ballPixels(r), 2 * r + 5, cx - r - 2, cy - r - 2)) {
+            int[] t = disc(r);
+            for (int dy = -r; dy <= r; dy++) {   // контур: чуть больший диск под телом
+                int hw = t[dy + r] + 1;
+                p.rect(cx - hw, cy + dy, 2 * hw + 1, 1, 0xAA4A5A7A);
             }
+            p.rect(cx - 1, cy - r - 1, 3, 1, 0xAA4A5A7A);
+            p.rect(cx - 1, cy + r + 1, 3, 1, 0xAA4A5A7A);
+            for (int dy = -r; dy <= r; dy++) {
+                int hw = t[dy + r];
+                p.rect(cx - hw, cy + dy, 2 * hw + 1, 1, 0xFFF4F8FF);
+                if (dy > r / 4) {
+                    int dark = Math.max(1, hw * 2 / 3);
+                    p.rect(cx + hw - dark + 1, cy + dy, dark, 1, 0xFFC8D4EE);
+                }
+            }
+            p.rect(cx - r / 2, cy - r / 2, Math.max(1, r / 3), 1, 0xFFFFFFFF);
         }
-        p.rect(cx - r / 2, cy - r / 2, Math.max(1, r / 3), 1, 0xFFFFFFFF);
 
         boolean child = hasChild(b);
         if (b.parent != null && !child) {          // голова: глаза, нос и шарф

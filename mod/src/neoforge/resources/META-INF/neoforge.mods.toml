@@ -12,7 +12,7 @@ displayName="Overtone"
 logoFile="assets/musicplayer/icon.png"
 # мод нужен только тем, кто хочет музыку: остальные спокойно заходят на сервер с ним
 displayTest="IGNORE_ALL_VERSION"
-authors="chifir4ik, PabJlo"
+authors="chifir4ik, PabJlo, qweowix"
 credits="Design based on SpotifyMusicMod by Kart-Modding (MIT): https://github.com/Kart-Modding/SpotifyMusicMod"
 description='''
 Music in Minecraft: Yandex Music, SoundCloud and your own files, karaoke lyrics, flying words in the world and a pretty Now Playing HUD. Works from the main menu too. English, Russian, Japanese.

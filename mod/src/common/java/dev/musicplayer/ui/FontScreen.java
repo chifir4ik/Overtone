@@ -62,9 +62,10 @@ public class FontScreen extends ModScreen {
 
     @Override
     protected void init() {
+        GuiFit.fit(this, 516, 356);
         FontCatalog.scanOnce();
         layout();
-        search = new EditBox(font, listX + 7, py + HEADER_H + 12, Math.max(40, listW - 14), 10, Component.empty());
+        search = PlayerTheme.field(new EditBox(font, listX + 7, py + HEADER_H + 12, Math.max(40, listW - 14), 10, Component.empty()));
         search.setBordered(false);
         search.setHint(Component.literal(T.get("font.search")));
         search.setMaxLength(60);
@@ -169,7 +170,7 @@ public class FontScreen extends ModScreen {
         if (!FontCatalog.scanning() && FontCatalog.entries().size() != lastCount) { lastCount = FontCatalog.entries().size(); refilter(); }
 
         th.window(g, px, py, pw, ph);
-        g.text(font, "♪ " + MusicPlayerMod.NAME, px + 12, py + 10, th.accent);
+        g.text(font, "♪ " + MusicPlayerMod.NAME, px + 12, py + 8, th.title);
         g.text(font, T.get("font.title"), px + 14 + font.width("♪ " + MusicPlayerMod.NAME) + 6, py + 10, PlayerTheme.TEXT_DIM);
         g.fill(px + 10, py + HEADER_H - 2, px + pw - 10, py + HEADER_H - 1, PlayerTheme.argb(0xFFFFFF, 16));
 
@@ -189,7 +190,8 @@ public class FontScreen extends ModScreen {
         r[0] = x; r[1] = y; r[2] = w; r[3] = 16;
         boolean hover = in(r, mouseX, mouseY);
         PlayerTheme.rrect(g, x, y, w, 16, 8, active ? th.rowCurrent : hover ? th.hover : th.trackBg);
-        g.text(font, text, x + (w - font.width(text)) / 2, y + 4, active ? th.accent : hover ? PlayerTheme.TEXT_MAIN : PlayerTheme.TEXT_MID);
+        String fit = font.plainSubstrByWidth(text, Math.max(0, w - 6));
+        g.text(font, fit, x + (w - font.width(fit)) / 2, y + 4, active ? th.accentInk : hover ? PlayerTheme.TEXT_MAIN : PlayerTheme.TEXT_MID);
     }
 
     private void drawToolbar(Canvas g) {
@@ -239,7 +241,7 @@ public class FontScreen extends ModScreen {
             String title = def ? T.get("font.default") : e.title();
             int tx = listX + 10;
             int tagsW = def ? 0 : 56;
-            g.text(font, font.plainSubstrByWidth(title, listW - 20 - tagsW), tx, y + 4, sel ? th.accent : PlayerTheme.TEXT_MAIN);
+            g.text(font, font.plainSubstrByWidth(title, listW - 20 - tagsW), tx, y + 4, sel ? th.accentInk : PlayerTheme.TEXT_MAIN);
             int tagX = listX + listW - 8;
             if (def) {
                 String note = T.get("font.default_note");
@@ -330,11 +332,11 @@ public class FontScreen extends ModScreen {
         PlayerTheme.rrect(g, doneBtn[0], doneBtn[1], dw, 20, Math.min(th.radius + 1, 10), hoverDone ? th.hover : th.trackBg);
         g.text(font, done, doneBtn[0] + 12, doneBtn[1] + 6, PlayerTheme.TEXT_MAIN);
         PlayerTheme.rrect(g, applyBtn[0], applyBtn[1], aw, 20, Math.min(th.radius + 1, 10), !can ? th.trackBg : hoverApply ? th.accentHover : th.accent);
-        g.text(font, apply, applyBtn[0] + 12, applyBtn[1] + 6, can ? PlayerTheme.TEXT_MAIN : PlayerTheme.TEXT_DIM);
+        g.text(font, apply, applyBtn[0] + 12, applyBtn[1] + 6, can ? PlayerTheme.ON_ACCENT : PlayerTheme.TEXT_DIM);
 
         String status; int color = PlayerTheme.TEXT_DIM;
         FontPack.State st = FontPack.state();
-        if (st == FontPack.State.WORKING) { status = T.get("font.working"); color = th.accent; }
+        if (st == FontPack.State.WORKING) { status = T.get("font.working"); color = th.accentInk; }
         else if (st == FontPack.State.ERROR) { status = T.get("pack".equals(FontPack.message()) ? "font.pack_off" : "font.error"); color = PlayerTheme.WARN; }
         else if (changed()) status = T.get("font.pending");
         else status = T.get(pendingId.isEmpty() ? "font.hint_default" : "font.applied");

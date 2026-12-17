@@ -40,6 +40,7 @@ public class ShareScreen extends ModScreen {
 
     @Override
     protected void init() {
+        GuiFit.fit(this, 316, 246);
         pw = Math.min(width - 16, 300);
         ph = Math.min(height - 16, 230);
         px = (width - pw) / 2;
@@ -60,7 +61,7 @@ public class ShareScreen extends ModScreen {
         th.window(g, px, py, pw, ph);
         g.fill(px + 10, py + 24, px + pw - 10, py + 25, PlayerTheme.argb(0xFFFFFF, 16));
         ShareHud.headphones(g, px + 14, py + 9, 1, th.accent);
-        g.text(font, T.get("share.title"), px + 26, py + 9, th.accent);
+        g.text(font, T.get("share.title"), px + 26, py + 8, th.title);
 
         String done = T.get("share.done");
         int dw = font.width(done) + 16, hx = px + pw - 12 - dw;
@@ -131,10 +132,11 @@ public class ShareScreen extends ModScreen {
         int box = kind == Kind.LISTENER ? th.accent : PlayerTheme.argb(th.accentRgb, hov ? 160 : 110);
         PlayerTheme.rrect(g, lx + 4, y + 2, size, size, 4, box);
         String letter = name.isEmpty() ? "?" : name.substring(0, 1).toUpperCase(java.util.Locale.ROOT);
-        g.text(font, letter, lx + 4 + (size - font.width(letter)) / 2, y + 2 + (size - font.lineHeight) / 2 + 1, PlayerTheme.TEXT_MAIN);
+        g.text(font, letter, lx + 4 + (size - font.width(letter)) / 2, y + 2 + (size - font.lineHeight) / 2 + 1,
+                kind == Kind.LISTENER ? PlayerTheme.ON_ACCENT : th.onTint(hov ? 160 : 110));
 
         int tx = lx + size + 10, tw = lw - size - 100;
-        g.text(font, font.plainSubstrByWidth(name, tw), tx, y + 3, kind == Kind.LISTENER ? th.accent : PlayerTheme.TEXT_MAIN);
+        g.text(font, font.plainSubstrByWidth(name, tw), tx, y + 3, kind == Kind.LISTENER ? th.accentInk : PlayerTheme.TEXT_MAIN);
         String sub = kind == Kind.LISTENER ? T.get("share.is_listening") : distance(id);
         g.text(font, font.plainSubstrByWidth(sub, tw), tx, y + 3 + font.lineHeight, PlayerTheme.TEXT_DIM);
 
@@ -175,14 +177,16 @@ public class ShareScreen extends ModScreen {
         } else {
             PlayerTheme.rrect(g, x, y, w, h, br, blend(th.trackBg, th.hover, gl));
         }
-        int fg = primary ? (can ? PlayerTheme.TEXT_MAIN : PlayerTheme.TEXT_DIM) : blend(PlayerTheme.TEXT_MID, PlayerTheme.TEXT_MAIN, gl);
-        g.text(font, label, x + (w - font.width(label)) / 2, y + (h - font.lineHeight) / 2 + 1, fg);
+        int fg = primary ? (can ? PlayerTheme.ON_ACCENT : PlayerTheme.TEXT_DIM) : blend(PlayerTheme.TEXT_MID, PlayerTheme.TEXT_MAIN, gl);
+        String fit = font.plainSubstrByWidth(label, Math.max(0, w - 8));
+        g.text(font, fit, x + (w - font.width(fit)) / 2, y + (h - font.lineHeight) / 2 + 1, fg);
         if (can) clicks.add(new Click(x, y, w, h, action));
     }
 
     private void empty(Canvas g, String line1, String line2, int top, int bottom) {
         int cx = px + pw / 2, cy = (top + bottom) / 2 - 16;
         ShareHud.headphones(g, cx - 12, cy - 12, 3, PlayerTheme.argb(th.accentRgb, 140));
+        line1 = font.plainSubstrByWidth(line1, pw - 40);
         g.text(font, line1, cx - font.width(line1) / 2, cy + 16, PlayerTheme.TEXT_MID);
         String l2 = font.plainSubstrByWidth(line2, pw - 40);
         g.text(font, l2, cx - font.width(l2) / 2, cy + 28, PlayerTheme.TEXT_DIM);

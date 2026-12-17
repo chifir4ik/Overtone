@@ -152,6 +152,23 @@ public final class TrackLyrics {
         return lines;
     }
 
+    /** Текст из редактора (расширенный LRC с цветами слов) становится своим текстом песни. */
+    public static List<LyricLine> saveEdited(Track t, String lrc) throws IOException {
+        List<LyricLine> lines = LrcParser.parse(lrc);
+        if (lines.isEmpty()) lines = LrcParser.plain(lrc);
+        if (lines.isEmpty()) throw new IOException("no lyrics");
+        String name = key(t).replaceAll("[^A-Za-z0-9_.-]", "_") + ".lrc";
+        Files.createDirectories(folder());
+        Entry old = entry(t, false);
+        if (old != null && old.file != null && !old.file.equals(name)) Files.deleteIfExists(folder().resolve(old.file));
+        Path tmp = folder().resolve(name + ".tmp");
+        Files.writeString(tmp, lrc, StandardCharsets.UTF_8);
+        Files.move(tmp, folder().resolve(name), StandardCopyOption.REPLACE_EXISTING);
+        entry(t, true).file = name;
+        save(t);
+        return lines;
+    }
+
     public static void removeCustom(Track t) {
         Entry e = t == null ? null : entry(t, false);
         if (e == null || e.file == null) return;

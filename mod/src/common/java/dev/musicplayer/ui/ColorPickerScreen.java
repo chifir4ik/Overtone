@@ -42,6 +42,7 @@ public final class ColorPickerScreen extends ModScreen {
 
     @Override
     protected void init() {
+        GuiFit.fit(this, PW + 16, PH + 16);
         px = (width - PW) / 2;
         py = (height - PH) / 2;
         sx = px + 16;
@@ -49,7 +50,7 @@ public final class ColorPickerScreen extends ModScreen {
         hx = sx + SIZE + 12;
 
         int fy = sy + SIZE + 14;
-        hex = new EditBox(font, px + 16 + 48 + 6, fy + 5, PW - 32 - 48 - 12, 10, Component.empty());
+        hex = PlayerTheme.field(new EditBox(font, px + 16 + 48 + 6, fy + 5, PW - 32 - 48 - 12, 10, Component.empty()));
         hex.setBordered(false);
         hex.setMaxLength(7);
         hex.setResponder(this::typed);
@@ -90,7 +91,7 @@ public final class ColorPickerScreen extends ModScreen {
         th = PlayerTheme.current();
         g.fill(0, 0, width, height, th.dim);
         th.window(g, px, py, PW, PH);
-        g.text(font, T.get("picker.title"), px + 16, py + 12, th.accent);
+        g.text(font, T.get("picker.title"), px + 16, py + 7, th.title);
 
         if (square == null || squareHue != hue) {
             int[] px = new int[CELLS * CELLS];
@@ -130,7 +131,8 @@ public final class ColorPickerScreen extends ModScreen {
         boolean hover = inside(rect, mouseX, mouseY);
         int bg = primary ? (hover ? th.accentHover : th.accent) : (hover ? th.hover : th.trackBg);
         PlayerTheme.rrect(g, x, y, w, 20, 5, bg);
-        g.text(font, label, x + (w - font.width(label)) / 2, y + 6, PlayerTheme.TEXT_MAIN);
+        String fit = font.plainSubstrByWidth(label, Math.max(0, w - 8));
+        g.text(font, fit, x + (w - font.width(fit)) / 2, y + 6, primary ? PlayerTheme.ON_ACCENT : PlayerTheme.TEXT_MAIN);
     }
 
     private static boolean inside(int[] r, int x, int y) { return x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]; }

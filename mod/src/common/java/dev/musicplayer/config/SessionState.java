@@ -44,6 +44,7 @@ public final class SessionState {
     public String repeat = "OFF";
     public String platform;
     public boolean shuffle;
+    public boolean smartShuffle;
     /** Инструкция показывается один раз при первом открытии плеера. */
     public boolean helpSeen;
     public List<TrackData> userQueue = new ArrayList<>();

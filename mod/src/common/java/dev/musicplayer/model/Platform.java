@@ -2,11 +2,15 @@ package dev.musicplayer.model;
 
 import dev.musicplayer.util.T;
 
+/** Порядок констант — порядок карточек на экране выбора площадки. Сохраняется только id, поэтому порядок можно менять. */
 public enum Platform {
     YANDEX("yandex", 0xFFCC00, true),
+    SPOTIFY("spotify", 0x1DB954, true),
+    YOUTUBE("youtube", 0xFF0033, false),
+    APPLE("apple", 0xFA2D48, false),
+    DEEZER("deezer", 0xA238FF, false),
     SOUNDCLOUD("soundcloud", 0xFF5500, false),
-    LOCAL("local", 0x34D399, false),
-    SPOTIFY("spotify", 0x1DB954, true);
+    LOCAL("local", 0x34D399, false);
 
     public final String id;
     public final int rgb;

@@ -19,6 +19,9 @@ final class PlatformIcons {
             case SOUNDCLOUD -> soundcloud(g, x, y, size);
             case LOCAL -> folder(g, x, y, size);
             case SPOTIFY -> spotify(g, x, y, size);
+            case YOUTUBE -> youtube(g, x, y, size);
+            case APPLE -> apple(g, x, y, size);
+            case DEEZER -> deezer(g, x, y, size);
         }
     }
 
@@ -54,5 +57,37 @@ final class PlatformIcons {
         PlayerTheme.rrect(g, x + u(5, s), y + u(7, s), u(14, s), Math.max(1, u(2.2f, s)), u(1.1f, s), INK);
         PlayerTheme.rrect(g, x + u(6, s), y + u(11, s), u(12, s), Math.max(1, u(1.9f, s)), u(1, s), INK);
         PlayerTheme.rrect(g, x + u(7, s), y + u(14.6f, s), u(9.5f, s), Math.max(1, u(1.6f, s)), u(0.8f, s), INK);
+    }
+
+    /** Красный круг с белым кольцом и треугольником «play». */
+    private static void youtube(Canvas g, int x, int y, int s) {
+        PlayerTheme.rrect(g, x, y, s, s, u(7, s), 0xFFFF0033);
+        int c = x + s / 2, cy = y + s / 2, r = u(6.5f, s);
+        PlayerTheme.circle(g, c, cy, r, WHITE);
+        PlayerTheme.circle(g, c, cy, Math.max(1, r - Math.max(1, u(1.4f, s))), 0xFFFF0033);
+        int th = Math.max(3, u(6, s));
+        PlayerTheme.tri(g, c - th / 3, cy, Math.max(2, th * 4 / 5), th, true, WHITE);
+    }
+
+    /** Розово-красная плитка с нотой. */
+    private static void apple(Canvas g, int x, int y, int s) {
+        PlayerTheme.rrect(g, x, y, s, s, u(7, s), 0xFFFA2D48);
+        PlayerTheme.rrect(g, x + u(5, s), y + u(13, s), u(10, s), u(9, s), u(3, s), 0xFFFC5C65);
+        int stem = Math.max(1, u(1.8f, s));
+        g.fill(x + u(13, s), y + u(5.5f, s), x + u(13, s) + stem, y + u(16, s), WHITE);
+        g.fill(x + u(13, s), y + u(5.5f, s), x + u(18, s), y + u(5.5f, s) + stem, WHITE);
+        g.fill(x + u(18, s) - stem, y + u(5.5f, s), x + u(18, s), y + u(9, s), WHITE);
+        PlayerTheme.circle(g, x + u(11, s), y + u(16.5f, s), u(2.6f, s), WHITE);
+    }
+
+    /** Фиолетовая плитка со столбиками эквалайзера. */
+    private static void deezer(Canvas g, int x, int y, int s) {
+        PlayerTheme.rrect(g, x, y, s, s, u(7, s), 0xFFA238FF);
+        int[] h = {4, 7, 10, 6, 8};
+        int bw = Math.max(1, u(2.2f, s)), base = y + u(18, s);
+        for (int i = 0; i < h.length; i++) {
+            int bx = x + u(4.5f + i * 3.3f, s);
+            g.fill(bx, base - u(h[i], s), bx + bw, base, WHITE);
+        }
     }
 }

@@ -1,7 +1,6 @@
 package dev.musicplayer.audio;
 
 import javax.sound.sampled.AudioFormat;
-import javax.sound.sampled.SourceDataLine;
 import java.util.function.Consumer;
 
 /** Общая часть проигрывателей, которые декодируют трек в PCM сами: поток, пауза, перемотка, громкость. */
@@ -86,7 +85,7 @@ public class StreamPlayer implements AudioEngine {
         if (s == null) return;
         lastPositionMs = s.position();
         s.stop = true;
-        try { SourceDataLine l = s.line; if (l != null) { l.stop(); l.flush(); } } catch (Exception ignored) {}
+        try { PcmOut l = s.out; if (l != null) { l.stop(); l.flush(); } } catch (Exception ignored) {}
         session = null;
     }
 
@@ -96,28 +95,30 @@ public class StreamPlayer implements AudioEngine {
         final Runnable end;
         volatile boolean stop;
         volatile boolean alive = true;
-        volatile SourceDataLine line;
-        volatile boolean softGain;
+        volatile PcmOut out;
 
         Session(byte[] raw, long startMs, Runnable end) { this.raw = raw; this.startMs = startMs; this.end = end; }
 
         long position() {
-            SourceDataLine l = line;
-            return startMs + (l == null ? 0 : l.getMicrosecondPosition() / 1000);
+            PcmOut l = out;
+            return startMs + (l == null ? 0 : l.microsecondPosition() / 1000);
         }
 
         void applyVolume() {
-            SourceDataLine l = line;
-            if (l != null) softGain = !Mp3Player.applyGain(l, volume);
+            PcmOut l = out;
+            if (l != null) l.setVolume(volume);
         }
 
         @Override public void run() {
             try (Source src = opener.open(raw, startMs)) {
                 AudioFormat format = src.format();
-                SourceDataLine l = Mp3Player.openLine(format);
-                line = l;
+                PcmOut l = AudioOutput.open(format);
+                out = l;
+                if (stop) return;
                 applyVolume();
                 l.start();
+                dev.musicplayer.MusicPlayerMod.LOGGER.info("Audio: output opened {} Hz, {} ch, {}",
+                        format.getSampleRate(), format.getChannels(), l.describe());
                 pump(src, l, format.getFrameSize());
                 if (!stop) l.drain();
                 if (!stop && end != null) { lastPositionMs = position(); end.run(); }
@@ -129,11 +130,11 @@ public class StreamPlayer implements AudioEngine {
                 }
             } finally {
                 alive = false;
-                try { SourceDataLine l = line; if (l != null) { l.stop(); l.close(); } } catch (Exception ignored) {}
+                try { PcmOut l = out; if (l != null) l.close(); } catch (Exception ignored) {}
             }
         }
 
-        private void pump(Source src, SourceDataLine l, int frameSize) throws Exception {
+        private void pump(Source src, PcmOut l, int frameSize) throws Exception {
             byte[] buf = new byte[frameSize * 2048];
             int n;
             while (!stop && (n = src.read(buf)) > 0) {
@@ -143,20 +144,9 @@ public class StreamPlayer implements AudioEngine {
                 }
                 if (stop) break;
                 if (!l.isRunning()) l.start();
-                AudioFormat lf = l.getFormat();
-                dev.musicplayer.viz.Spectrum.feedPcm16(buf, n, lf.getChannels(), lf.getSampleRate(),
-                        l.getBufferSize() - l.available() + n);
-                if (softGain) scale(buf, n, volume);
+                AudioFormat lf = l.format();
+                dev.musicplayer.viz.Spectrum.feedPcm16(buf, n, lf.getChannels(), lf.getSampleRate(), l.bufferedBytes() + n);
                 l.write(buf, 0, n);
-            }
-        }
-
-        private void scale(byte[] b, int n, float gain) {
-            for (int i = 0; i + 1 < n; i += 2) {
-                short v = (short) ((b[i] & 0xFF) | (b[i + 1] << 8));
-                v = (short) (v * gain);
-                b[i] = (byte) v;
-                b[i + 1] = (byte) (v >> 8);
             }
         }
     }

@@ -14,7 +14,7 @@ public final class HudConfig {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static HudConfig instance;
 
-    public enum Layout { CARD, CLASSIC, BAR, COMPACT, HOTBAR, VANILLA }
+    public enum Layout { CARD, CLASSIC, BAR, COMPACT, HOTBAR, VANILLA, VINYL, CASSETTE, ISLAND, NEON }
 
     public enum Anchor {
         TOP_LEFT(-1, -1), TOP_CENTER(0, -1), TOP_RIGHT(1, -1),
@@ -170,6 +170,8 @@ public final class HudConfig {
     public int lyricsLines = 5;
     /** Показывать уже спетые строки в режиме караоке. */
     public boolean lyricsShowPast = false;
+    /** Субтитры остаются на экране, даже когда интерфейс спрятан на F1. */
+    public boolean lyricsOnF1 = false;
     public int lyricsBackground = 40;
     public boolean lyricsAccent = true;
     public boolean lyricsShadow = true;

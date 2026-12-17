@@ -1,5 +1,6 @@
 package dev.musicplayer.controller;
 
+import dev.musicplayer.local.LocalPlaylists;
 import dev.musicplayer.util.T;
 import dev.musicplayer.audio.GameVolume;
 import dev.musicplayer.config.SessionState;
@@ -9,11 +10,16 @@ import dev.musicplayer.model.MusicEntity;
 import dev.musicplayer.model.Page;
 import dev.musicplayer.model.Platform;
 import dev.musicplayer.model.Track;
+import dev.musicplayer.config.PlayerConfig;
+import dev.musicplayer.model.SearchAll;
+import dev.musicplayer.provider.AppleMusicProvider;
+import dev.musicplayer.provider.DeezerProvider;
 import dev.musicplayer.provider.LocalMusicProvider;
 import dev.musicplayer.provider.MusicProvider;
 import dev.musicplayer.provider.SoundCloudProvider;
 import dev.musicplayer.provider.SpotifyProvider;
 import dev.musicplayer.provider.YandexMusicProvider;
+import dev.musicplayer.provider.YouTubeMusicProvider;
 import dev.musicplayer.share.ShareClient;
 
 import java.nio.file.Path;
@@ -23,6 +29,9 @@ import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /** Состояние плеера. Живёт, пока запущена игра: музыка продолжает играть, когда экран закрыт. */
@@ -35,6 +44,10 @@ public final class PlayerController {
     public final LocalMusicProvider local = new LocalMusicProvider();
     public final SoundCloudProvider soundcloud = new SoundCloudProvider();
     public final SpotifyProvider spotify = new SpotifyProvider();
+    public final YouTubeMusicProvider youtube = new YouTubeMusicProvider();
+    /** Полные треки Apple Music и Deezer ищутся на YouTube Music, поэтому им нужен его провайдер. */
+    public final AppleMusicProvider apple = new AppleMusicProvider(youtube);
+    public final DeezerProvider deezer = new DeezerProvider(youtube);
     private final Map<Platform, MusicProvider> providers = new EnumMap<>(Platform.class);
 
     /** Площадка, открытая в плеере. null — пользователь на экране выбора. Музыка при этом играет дальше. */
@@ -89,6 +102,17 @@ public final class PlayerController {
     /** Заранее выбранные следующие треки в режиме «случайно»: нужны, чтобы знать, что скачивать наперёд. */
     private final ArrayDeque<Integer> shufflePlan = new ArrayDeque<>();
     private int prefetchTick;
+    /** Smart Shuffle (Spotify): между своими треками в случайном порядке играют похожие, подобранные по текущему. */
+    public volatile boolean smartShuffle;
+    private final Set<String> recommended = ConcurrentHashMap.newKeySet();
+    private volatile CompletableFuture<Track> nextReco;
+    private volatile String recoFor;
+    private int sinceReco;
+    /** Откуда очередь: «Любимые» или страница плейлиста. Нужно Spotify, чтобы после трека он сам продолжал то же самое. */
+    private volatile MusicEntity queueSource;
+    private volatile boolean queueIsLiked;
+    /** results сейчас — «Любимые» активной площадки (а не результаты поиска). */
+    private volatile boolean resultsAreLiked;
     /** Результаты — это вся локальная библиотека: она обновляется сама, пока идёт индексация. */
     private volatile boolean showingLibrary;
     private int libraryVersion = -1;
@@ -99,9 +123,17 @@ public final class PlayerController {
         providers.put(Platform.LOCAL, local);
         providers.put(Platform.SOUNDCLOUD, soundcloud);
         providers.put(Platform.SPOTIFY, spotify);
+        providers.put(Platform.YOUTUBE, youtube);
+        providers.put(Platform.APPLE, apple);
+        providers.put(Platform.DEEZER, deezer);
+        youtube.setReserve(List.of(local, yandex, soundcloud));   // по порядку: файл на диске, Яндекс, SoundCloud
         for (MusicProvider p : providers.values()) {
             p.onFinished(() -> onTrackEnd(p));
-            p.onAudioError(m -> { status = T.get("status.audio_error", m); idle = true; });   // idle — чтобы кнопка play пробовала снова
+            p.onAudioError(m -> {
+                dev.musicplayer.MusicPlayerMod.LOGGER.warn("Audio error ({}): {}", p.platform().id, m);
+                status = T.get("status.audio_error", m);
+                idle = true;
+            });   // idle — чтобы кнопка play пробовала снова
         }
         restoreSession();
         applyVolume(true);
@@ -121,6 +153,7 @@ public final class PlayerController {
         SessionState st = SessionState.get();
         volume = st.volume;
         shuffle = st.shuffle;
+        smartShuffle = st.shuffle && st.smartShuffle;
         Platform lastPlatform = Platform.byIdOrNull(st.platform);
         platform = lastPlatform != null && providers.containsKey(lastPlatform) ? lastPlatform : null;
         try { repeat = Repeat.valueOf(st.repeat); } catch (Exception e) { repeat = Repeat.OFF; }
@@ -146,6 +179,7 @@ public final class PlayerController {
         SessionState st = SessionState.get();
         st.volume = volume;
         st.shuffle = shuffle;
+        st.smartShuffle = smartShuffle;
         st.repeat = repeat.name();
         st.platform = platform == null ? null : platform.id;
         st.setTrack(current);
@@ -161,6 +195,7 @@ public final class PlayerController {
             libraryVersion = local.libraryVersion();
             local.likedTracks().thenAccept(this::setResults);
         }
+        if (pagesVersion != local.libraryVersion()) refreshLocalPages();
         SessionState.flushIfDirty(2000);
         if (++prefetchTick >= 100) { prefetchTick = 0; refreshPrefetch(); }   // раз в ~5 с: повтор после сбоев, смена настроек
     }
@@ -199,6 +234,13 @@ public final class PlayerController {
             trail.clear();
             tab = Tab.TRACKS;
             results = List.of();
+            resultsAreLiked = false;
+            // раньше здесь оставались артисты и плейлисты прошлой площадки: на вкладке «Плейлисты» Spotify
+            // висели плейлисты Яндекса, и клик по ним открывал чужой id
+            artists = List.of();
+            albums = List.of();
+            MusicProvider np = providers.get(p);
+            playlists = np != null && np.hasMyPlaylists() ? List.of(MusicEntity.MINE) : List.of();
             resultsVersion++;
         }
         persist();
@@ -219,6 +261,61 @@ public final class PlayerController {
         selectPlatform(Platform.LOCAL);
         loadLiked();
         return true;
+    }
+
+    private volatile int pagesVersion;
+
+    /** Открытые страницы своих плейлистов после правки или новой индексации: меняются только те, где другой список. */
+    private void refreshLocalPages() {
+        pagesVersion = local.libraryVersion();
+        if (platform != Platform.LOCAL) return;
+        for (int i = trail.size() - 1; i >= 0; i--) {
+            Page old = trail.get(i), now = local.page(old.source());
+            if (now == null) trail.remove(i);
+            else if (!now.tracks().equals(old.tracks()) || !now.entities().equals(old.entities())) trail.set(i, now);
+        }
+    }
+
+    public void createLocalPlaylist() {
+        java.util.Set<String> names = new java.util.HashSet<>();
+        for (LocalPlaylists.Info i : LocalPlaylists.list()) names.add(i.name());
+        int n = 1;
+        while (names.contains(T.get("pl.default", n))) n++;
+        openLocalPlaylist(LocalPlaylists.create(T.get("pl.default", n)).id());
+    }
+
+    public void openLocalPlaylist(String id) {
+        trail.clear();
+        open(MusicEntity.MINE);
+        if (LocalPlaylists.get(id) != null) open(new MusicEntity(MusicEntity.Kind.PLAYLIST, id, "", "", null));
+    }
+
+    public void deleteLocalPlaylist(String id) {
+        LocalPlaylists.Info i = LocalPlaylists.get(id);
+        if (i == null) return;
+        LocalPlaylists.delete(id);
+        refreshLocalPages();
+        status = T.get("pl.deleted", i.name());
+    }
+
+    public void setInPlaylist(String id, List<Track> tracks, boolean in) {
+        LocalPlaylists.set(id, tracks.stream().map(Track::id).toList(), in);
+        refreshLocalPages();
+    }
+
+    /** Поднимает трек открытого плейлиста на строку выше. */
+    public void playlistMoveUp(int i) {
+        Page pg = page();
+        if (pg == null || i <= 0 || i >= pg.tracks().size()) return;
+        LocalPlaylists.swap(pg.source().id(), pg.tracks().get(i).id(), pg.tracks().get(i - 1).id());
+        refreshLocalPages();
+    }
+
+    public void addFilesToPlaylist(List<Path> paths, String id) {
+        local.addToPlaylist(paths, id).whenComplete((n, e) -> {
+            status = e != null ? T.get("status.error", msg(e)) : n == 0 ? T.get("status.no_audio_files") : T.get("pl.added", n);
+            pagesVersion = -1;   // страница обновится в ближайшем тике
+        });
     }
 
     public void submitToken(String text) {
@@ -266,6 +363,49 @@ public final class PlayerController {
         spotify.login(clientId).whenComplete((v, e) -> status = e == null ? "" : T.get("status.login_failed", msg(e)));
     }
 
+    /** Растёт, когда ссылка YouTube открылась: окно плеера по нему закрывает форму «По ссылке». */
+    public volatile int youtubeOpened;
+
+    /**
+     * Ссылка YouTube: ролик сразу играет, плейлист, альбом или артист открывается страницей (а если в ссылке был и
+     * трек — играет с него). save — ещё и сохранить в «Мои плейлисты».
+     */
+    public void openYouTubeLink(String text, boolean save) {
+        status = T.get("status.opening");
+        youtube.openLink(text).whenComplete((o, ex) -> {
+            if (ex != null) { status = T.get("status.error", msg(ex)); return; }
+            if (platform != Platform.YOUTUBE) selectPlatform(Platform.YOUTUBE);
+            waveView = false;
+            showingLibrary = false;
+            tab = Tab.TRACKS;
+            status = "";
+            Page pg = o.page();
+            MusicEntity src = pg.source();
+            if (src == null) {
+                trail.clear();
+                resultsAreLiked = false;
+                setResults(pg.tracks());
+                playFrom(pg.tracks(), 0);
+            } else {
+                trail.add(pg);
+                if (save && src.kind() != MusicEntity.Kind.ARTIST) savePlaylist(src, true);
+                int from = save || o.videoId() == null ? -1 : indexOf(pg.tracks(), o.videoId());
+                if (from >= 0) playFrom(pg.tracks(), from);
+            }
+            youtubeOpened++;
+        });
+    }
+
+    public void savePlaylist(MusicEntity e, boolean save) {
+        dev.musicplayer.config.SavedPlaylists.set(e, save);
+        status = T.get(save ? "status.playlist_saved" : "status.playlist_removed", e.title());
+    }
+
+    public void linkDeezer(String text) {
+        status = T.get("status.checking_token");
+        deezer.link(text).whenComplete((v, e) -> status = e == null ? "" : T.get("status.login_failed", msg(e)));
+    }
+
     public void openLocalFolder() {
         if (!local.openFolder()) status = T.get("status.folder_failed", dev.musicplayer.local.LocalLibrary.defaultFolder().toAbsolutePath().normalize());
     }
@@ -278,9 +418,9 @@ public final class PlayerController {
 
     public synchronized void logout() {
         MusicProvider p = active();
-        if (p == soundcloud) {
-            // SoundCloud играет и без аккаунта: отвязываем профиль, музыку не трогаем
-            soundcloud.logout();
+        if (p != null && !p.platform().needsLogin) {
+            // SoundCloud и Deezer играют и без аккаунта: отвязываем его, музыку не трогаем
+            p.logout();
             status = "";
             persist();
             return;
@@ -311,7 +451,9 @@ public final class PlayerController {
         waveView = false;
         MusicProvider p = active();
         if (p == null) return;
+        if (YouTubeMusicProvider.isLink(q)) { openYouTubeLink(q, false); return; }
         showingLibrary = false;
+        resultsAreLiked = false;
         status = T.get("status.searching");
         trail.clear();
         if (p == yandex) {
@@ -342,11 +484,29 @@ public final class PlayerController {
             });
             return;
         }
+        if (!p.searchKinds().isEmpty()) {
+            p.browseSearch(q.trim()).whenComplete((all, e) -> {
+                if (e != null) { status = T.get("status.search_error", msg(e)); return; }
+                applySearch(all);
+            });
+            return;
+        }
         p.search(q.trim()).whenComplete((r, e) -> {
             if (e != null) { status = T.get("status.search_error", msg(e)); return; }
             setResults(r);
             status = r.isEmpty() ? T.get("status.nothing_found") : "";
         });
+    }
+
+    private void applySearch(SearchAll all) {
+        artists = all.artists();
+        albums = all.albums();
+        playlists = all.playlists();
+        setResults(all.tracks());
+        tab = !all.tracks().isEmpty() ? Tab.TRACKS : !all.artists().isEmpty() ? Tab.ARTISTS
+                : !all.albums().isEmpty() ? Tab.ALBUMS : !all.playlists().isEmpty() && !(all.playlists().size() == 1 && all.playlists().get(0).isMine()) ? Tab.PLAYLISTS : Tab.TRACKS;
+        boolean onlyMine = all.playlists().stream().allMatch(MusicEntity::isMine);
+        status = all.tracks().isEmpty() && all.artists().isEmpty() && all.albums().isEmpty() && onlyMine ? T.get("status.nothing_found") : "";
     }
 
     public void loadLiked() {
@@ -361,6 +521,7 @@ public final class PlayerController {
         p.likedTracks().whenComplete((r, e) -> {
             if (e != null) { status = T.get("status.error", msg(e)); return; }
             setResults(r);
+            resultsAreLiked = true;
             status = r.isEmpty() ? T.get("status.empty_list", p.likedLabel()) : "";
         });
     }
@@ -372,17 +533,21 @@ public final class PlayerController {
     public void open(MusicEntity e) {
         if (e == null) return;
         status = T.get("status.opening");
-        (platform == Platform.SPOTIFY ? spotify.open(e) : yandex.open(e)).whenComplete((pg, ex) -> {
+        MusicProvider p = active();
+        if (p == null) return;
+        p.open(e).whenComplete((pg, ex) -> {
             if (ex != null) { status = T.get("status.error", msg(ex)); return; }
             waveView = false;
             trail.add(pg);
             tab = Tab.TRACKS;
-            status = pg.tracks().isEmpty() && pg.entities().isEmpty() ? T.get("status.nothing_found") : "";
+            status = p == local || !pg.tracks().isEmpty() || !pg.entities().isEmpty() ? ""
+                    : T.get(e.isMine() && p == youtube ? "status.yt_no_playlists" : "status.nothing_found");
         });
     }
 
     public void back() {
         if (!trail.isEmpty()) trail.remove(trail.size() - 1);
+        refreshLocalPages();   // плейлист могли переименовать
         tab = Tab.TRACKS;
     }
 
@@ -424,9 +589,13 @@ public final class PlayerController {
     public synchronized void playFrom(List<Track> list, int i) {
         if (i < 0 || i >= list.size() || lockedByShare()) return;
         stopWave();
+        Page pg = page();
+        queueSource = pg != null && pg.tracks() == list ? pg.source() : null;
+        queueIsLiked = queueSource == null && list == results && resultsAreLiked;
         queue = list; index = i;
         history.clear();
         shufflePlan.clear();
+        sinceReco = 1;   // первый трек — свой: после smartShuffleEvery своих играет подобранный
         playTrack(list.get(i));
     }
 
@@ -445,6 +614,29 @@ public final class PlayerController {
 
     public void clearHistory() {
         synchronized (listened) { listened.clear(); }
+    }
+
+    /** Бэнгеры для джекпота в казино: ищутся на открытой площадке по названию. */
+    private static final String[] JACKPOT = {
+            "Frank Sinatra Luck Be a Lady", "ABBA Money Money Money", "Pink Floyd Money", "Daft Punk Get Lucky",
+            "Daft Punk One More Time", "Queen Don't Stop Me Now", "a-ha Take On Me", "The Weeknd Blinding Lights",
+            "Gorillaz Feel Good Inc", "Arctic Monkeys Do I Wanna Know", "Survivor Eye of the Tiger",
+            "Michael Jackson Billie Jean", "AC/DC Highway to Hell", "Eminem Lose Yourself", "Kanye West Stronger",
+            "Rick Astley Never Gonna Give You Up", "Кино Группа крови", "Король и Шут Лесник", "Сплин Выхода нет",
+            "Земфира Хочешь", "C418 Sweden", "Lady Gaga Poker Face"};
+
+    /** Три одинаковых в слотах казино: случайный бэнгер ищется на открытой площадке и сразу играет. */
+    public void playJackpot() {
+        MusicProvider p = active();
+        if (p == null || lockedByShare()) return;
+        String q = JACKPOT[java.util.concurrent.ThreadLocalRandom.current().nextInt(JACKPOT.length)];
+        status = T.get("status.jackpot", q);
+        p.search(q).whenComplete((list, e) -> {
+            if (e != null) { status = T.get("status.search_error", msg(e)); return; }
+            if (list == null || list.isEmpty()) { status = T.get("status.nothing_found"); return; }
+            playFrom(new ArrayList<>(list.subList(0, 1)), 0);
+            status = "";
+        });
     }
 
     /** Клик по треку в истории. В волне текущий трек встаёт первым в очередь, так что «дальше» вернёт к нему. */
@@ -466,14 +658,50 @@ public final class PlayerController {
         lyricsLoading = true;
         status = T.get("status.loading_track");
         MusicProvider p = provider(t);
+        dev.musicplayer.MusicPlayerMod.LOGGER.info("Play {}:{} \"{} — {}\"", p.platform().id, t.id(), t.artist(), t.title());
         for (MusicProvider other : providers.values()) if (other != p) other.stop();
+        if (p == spotify) spotify.setContext(spotifyContext(t));
         p.play(t).whenComplete((v, e) -> {
             if (current != t) return;
             if (e != null) status = T.get("status.play_failed", msg(e));
-            else status = SoundCloudProvider.isPreviewOnly(t.id()) && p == soundcloud ? T.get("status.sc_preview") : "";
+            else if (SoundCloudProvider.isPreviewOnly(t.id()) && p == soundcloud) status = T.get("status.sc_preview");
+            else status = p.playNote(t);
         });
         refreshPrefetch();
         fetchLyrics(t, p, 0);
+        prepareReco();
+    }
+
+    /**
+     * Откуда Spotify запускать трек. Раньше трек всегда запускался внутри своего альбома, и если Overtone не успевал
+     * переключить трек в конце, Spotify продолжал этот альбом вместо «Любимых». Теперь: трек из «Любимых» — внутри
+     * «Любимых», из плейлиста — внутри плейлиста, иначе — список треков в том порядке, в каком их сыграет Overtone.
+     */
+    private SpotifyProvider.PlayContext spotifyContext(Track t) {
+        List<Track> q = queue;
+        int i = index;
+        boolean fromQueue = i >= 0 && i < q.size() && q.get(i) == t;
+        List<String> ahead = new ArrayList<>();
+        ahead.add(t.id());
+        for (Track u : userQueue) { if (provider(u) != spotify || ahead.size() > 40) break; ahead.add(u.id()); }
+        if (fromQueue && userQueue.isEmpty() && shuffle && q.size() > 1) {
+            fillShufflePlan(q.size());
+            for (int idx : shufflePlan) if (idx < q.size() && provider(q.get(idx)) == spotify) ahead.add(q.get(idx).id());
+        } else if (fromQueue && userQueue.isEmpty()) {
+            for (int k = 1; k < q.size() && ahead.size() <= 40; k++) {
+                int ni = i + k;
+                if (ni >= q.size()) { if (repeat == Repeat.ALL) ni %= q.size(); else break; }
+                if (provider(q.get(ni)) != spotify) break;
+                ahead.add(q.get(ni).id());
+            }
+        }
+        if (fromQueue && !shuffle) {
+            MusicEntity src = queueSource;
+            if (src != null && src.kind() == MusicEntity.Kind.PLAYLIST && !src.isMine())
+                return new SpotifyProvider.PlayContext("spotify:playlist:" + src.id(), ahead);
+            if (queueIsLiked) return new SpotifyProvider.PlayContext(SpotifyProvider.LIKED, ahead);
+        }
+        return new SpotifyProvider.PlayContext(null, ahead);
     }
 
     /** Файл .lrc / .ttml / .txt становится текстом играющей песни. */
@@ -486,6 +714,21 @@ public final class PlayerController {
             status = T.get("status.lyrics_saved");
         } catch (java.io.IOException e) {
             status = T.get("status.lyrics_bad_file", msg(e));
+        }
+    }
+
+    /** Сохраняет текст из редактора как свой текст песни t (если она ещё играет — сразу показывает его). */
+    public boolean saveEditedLyrics(Track t, String lrc) {
+        if (t == null) return false;
+        try {
+            List<LyricLine> got = dev.musicplayer.lyrics.TrackLyrics.saveEdited(t, lrc);
+            if (current != null && current.id().equals(t.id())) { lyrics = got; lyricsLoading = false; }
+            status = T.get("status.lyrics_saved");
+            return true;
+        } catch (java.io.IOException e) {
+            status = T.get("status.lyrics_bad_file", msg(e));
+            dev.musicplayer.MusicPlayerMod.LOGGER.warn("Could not save edited lyrics: {}", e.getMessage());
+            return false;
         }
     }
 
@@ -519,6 +762,13 @@ public final class PlayerController {
         });
     }
 
+    /** Включили ещё один источник: если у играющей песни текста нет, ищем заново. */
+    public void lyricsSourcesChanged() {
+        LyricsService.sourcesChanged();
+        Track t = current;
+        if (t != null && lyrics.isEmpty()) fetchLyrics(t, provider(t), 0);
+    }
+
     private void onTrackEnd(MusicProvider source) {
         if (source != engine() || ShareClient.I.listening()) return;   // следующий трек выберет раздающий
         Track t = current;
@@ -536,9 +786,25 @@ public final class PlayerController {
             return;
         }
         if (waveActive) { waveAdvance(manual); return; }
+        Track cur = current;
+        boolean smart = smartShuffle && shuffle && cur != null && provider(cur) == spotify;
+        if (smart && sinceReco >= PlayerConfig.get().smartShuffleEvery) {
+            CompletableFuture<Track> f = nextReco;
+            Track reco = f != null && f.isDone() && !f.isCompletedExceptionally() ? f.getNow(null) : null;
+            if (reco != null) {
+                sinceReco = 0;
+                nextReco = null;
+                recoFor = null;
+                recommended.add(reco.id());
+                history.push(index);
+                playTrack(reco);
+                return;
+            }
+        }
         List<Track> q = queue;
         int n = q.size();
         if (n == 0) return;
+        if (smart) sinceReco++;
         int ni;
         if (shuffle && n > 1) {
             history.push(index);
@@ -572,6 +838,7 @@ public final class PlayerController {
     public void reopenAudio() {
         if (current == null || idle) return;
         MusicProvider p = engine();
+        if (p == spotify) return;   // Spotify играет в своём приложении: вывод мода его не касается
         p.seek(p.positionMs());
     }
 
@@ -595,7 +862,61 @@ public final class PlayerController {
         engine().seek(Math.max(0, Math.min(dur - 500, ms)));
     }
 
-    public synchronized void toggleShuffle() { shuffle = !shuffle; history.clear(); shufflePlan.clear(); persist(); refreshPrefetch(); }
+    /** Выкл → случайно → Smart Shuffle (если играет Spotify) → выкл. */
+    public synchronized void toggleShuffle() {
+        if (!shuffle) { shuffle = true; smartShuffle = false; }
+        else if (!smartShuffle && smartAvailable()) { smartShuffle = true; sinceReco = 1; status = T.get("status.smart_on"); }
+        else { shuffle = false; smartShuffle = false; }
+        history.clear();
+        shufflePlan.clear();
+        persist();
+        refreshPrefetch();
+        prepareReco();
+    }
+
+    /** Кнопка Smart Shuffle на панели Spotify: включает и обычный «случайно», без него Smart Shuffle не работает. */
+    public synchronized void setSmartShuffle(boolean on) {
+        smartShuffle = on;
+        if (on) { shuffle = true; sinceReco = 1; status = T.get("status.smart_on"); }
+        history.clear();
+        shufflePlan.clear();
+        persist();
+        refreshPrefetch();
+        prepareReco();
+    }
+
+    /** Smart Shuffle есть только у Spotify: рекомендации подбираются к играющему треку. */
+    public boolean smartAvailable() {
+        Track c = current;
+        MusicProvider p = c != null ? provider(c) : active();
+        return p == spotify && spotify.isLoggedIn();
+    }
+
+    public boolean smartActive() { return smartShuffle && shuffle && smartAvailable(); }
+
+    /** Трек подобран Smart Shuffle, а не взят из твоего списка. */
+    public boolean isRecommended(Track t) { return t != null && t.id() != null && recommended.contains(t.id()); }
+
+    /**
+     * Подбираем похожий трек заранее, пока играет текущий: к нужному моменту он уже готов. Считаем только когда он
+     * понадобится следующим, а не на каждом треке: это несколько запросов к Deezer и Spotify.
+     */
+    private void prepareReco() {
+        Track c = current;
+        if (!smartShuffle || !shuffle || c == null || c.id() == null || provider(c) != spotify || waveActive) return;
+        if (sinceReco < PlayerConfig.get().smartShuffleEvery || !userQueue.isEmpty()) return;
+        CompletableFuture<Track> f = nextReco;
+        if (c.id().equals(recoFor) && f != null && !f.isCompletedExceptionally()) return;
+        recoFor = c.id();
+        Set<String> exclude = new java.util.HashSet<>(recommended);
+        for (Track t : queue) if (t.id() != null) exclude.add(t.id());
+        for (Track t : userQueue) if (t.id() != null) exclude.add(t.id());
+        for (Track t : historySnapshot()) if (t.id() != null) exclude.add(t.id());
+        nextReco = spotify.recommend(c, exclude);
+        nextReco.whenComplete((t, e) -> {
+            if (e != null) dev.musicplayer.MusicPlayerMod.LOGGER.info("Smart Shuffle: nothing similar to {} ({})", c.title(), e.getMessage());
+        });
+    }
 
     public void cycleRepeat() { repeat = Repeat.values()[(repeat.ordinal() + 1) % Repeat.values().length]; persist(); refreshPrefetch(); }
 
@@ -623,7 +944,14 @@ public final class PlayerController {
 
     /** Убирает локальный трек из библиотеки; файл на диске не удаляется. */
     public void removeLocal(Track t) {
-        if (local.remove(t.id())) status = T.get("status.local_removed", t.title());
+        if (t == null || !local.remove(t.id())) return;
+        status = T.get("status.local_removed", t.title());
+        // из открытого списка и очереди трек пропадает сразу, а не после следующего поиска
+        java.util.function.Predicate<Track> same = x -> x != null && t.id().equals(x.id()) && java.util.Objects.equals(t.provider(), x.provider());
+        results = results.stream().filter(same.negate()).toList();
+        userQueue.removeIf(same);
+        persist();
+        refreshPrefetch();
     }
 
     public void clearQueue() { userQueue.clear(); persist(); refreshPrefetch(); }
