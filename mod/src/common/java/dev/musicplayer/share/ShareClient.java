@@ -46,11 +46,9 @@ public final class ShareClient {
     public record Note(String text, boolean good, long at) {}
 
     private Object connection;
-    private boolean helloSent, available;
+    private final ShareHandshake handshake = new ShareHandshake();
     /** Игроки с Overtone и цвет их значка. */
     private final Map<UUID, Integer> roster = new ConcurrentHashMap<>();
-    private boolean sentVisible;
-    private int sentRgb = -1;
 
     private volatile Invite invite;
     private volatile List<ShareProto.Listener> listeners = List.of();
@@ -64,7 +62,8 @@ public final class ShareClient {
     /** Трек слушателя хотя бы раз заиграл: до этого его нельзя ни ставить на паузу, ни мотать. */
     private boolean started;
     private volatile boolean localPause;
-    private long lastSeek;
+    private long lastSeek, resolution;
+    private boolean align;
 
     private String sentKey;
     private boolean sentPlaying;
@@ -86,9 +85,9 @@ public final class ShareClient {
     // --- что читает интерфейс ---
 
     /** На сервере есть плагин или Overtone: «наушник» работает. */
-    public boolean available() { return available; }
+    public boolean available() { return handshake.ready(); }
 
-    public boolean hasOvertone(UUID id) { return available && roster.containsKey(id); }
+    public boolean hasOvertone(UUID id) { return available() && roster.containsKey(id); }
 
     /** Цвет, который выбрал себе сам игрок: у всех на сервере его значок одинаковый. */
     public int badgeColor(UUID id) {
@@ -146,7 +145,7 @@ public final class ShareClient {
 
     /** null — можно делиться; иначе ключ подсказки, почему нельзя. */
     public String whyCantShare() {
-        if (!available) return "share.no_server";
+        if (!available()) return "share.no_server";
         if (listening()) return "share.denied.5";
         PlayerController ctl = PlayerController.I;
         return ctl.current == null || ctl.idle ? "share.need_track" : null;
@@ -170,7 +169,7 @@ public final class ShareClient {
     public List<Aim> nearby() {
         Minecraft mc = Minecraft.getInstance();
         List<Aim> out = new ArrayList<>();
-        if (mc.player == null || mc.level == null || !available) return out;
+        if (mc.player == null || mc.level == null || !available()) return out;
         for (Player p : mc.level.players()) {
             if (p == mc.player || !roster.containsKey(p.getUUID())) continue;
             if (p.distanceTo(mc.player) > ShareRelay.INVITE_RANGE) continue;
@@ -227,28 +226,20 @@ public final class ShareClient {
             connection = conn;
         }
         if (conn == null || mc.player == null) return;
-        // канал сервер объявляет чуть позже входа, поэтому пробуем, пока не получится
-        PlayerConfig pc = PlayerConfig.get();
-        int rgb = pc.accentRgb() & 0xFFFFFF;
-        if (!helloSent && ShareNet.canSend()) {
-            helloSent = true;
-            sayHello(pc.shareVisible, rgb);
+        if (!ShareNet.canSend()) {
+            if (available()) reset();
+            else handshake.reset();
+            return;
         }
-        if (!available) return;
-        // сменил цвет плеера или скрылся в настройках: остальные сразу видят новый значок
-        if (pc.shareVisible != sentVisible || rgb != sentRgb) sayHello(pc.shareVisible, rgb);
+        PlayerConfig pc = PlayerConfig.get();
+        handshake.tick(System.nanoTime(), pc.shareVisible, pc.accentRgb() & 0xFFFFFF);
+        if (!available()) return;
 
         Invite inv = invite;
         if (inv != null && System.currentTimeMillis() - inv.at() > INVITE_TTL_MS) invite = null;
         tickAim(mc);
         if (!listeners.isEmpty()) tickHost();
         if (host != null) tickListen();
-    }
-
-    private void sayHello(boolean visible, int rgb) {
-        sentVisible = visible;
-        sentRgb = rgb;
-        ShareNet.send(ShareProto.hello(visible, rgb));
     }
 
     private void tickAim(Minecraft mc) {
@@ -321,7 +312,7 @@ public final class ShareClient {
         long now = System.currentTimeMillis();
         long expected = sentPos + (sentPlaying ? now - sentAt : 0);
         boolean changed = !s.key().equals(sentKey) || s.playing() != sentPlaying;
-        boolean jumped = s.playing() && Math.abs(s.positionMs() - expected) > DRIFT_MS;
+        boolean jumped = Math.abs(s.positionMs() - expected) > 500;
         if (!forceSend && !changed && !jumped && now - sentAt < 4000) return;
         forceSend = false;
         sentKey = s.key();
@@ -341,19 +332,23 @@ public final class ShareClient {
 
         long now = System.currentTimeMillis();
         boolean shouldPlay = r.playing() && !localPause;
+        long expected = r.positionMs() + (r.playing() ? Math.max(0, now - remoteAt) : 0);
+        if (r.durationMs() > 0) expected = Math.min(expected, Math.max(0, r.durationMs() - 500));
+        // Align on join and on explicit changes, without seeking on every normal clock update.
+        boolean adjust = align && Math.abs(engine.positionMs() - expected) > 200;
+        align = false;
         if (!shouldPlay) {
             if (engine.isPlaying()) engine.pause();
+            if (adjust && !localPause) engine.seek(expected);
             return;
         }
-        long expected = r.positionMs() + (now - remoteAt);
-        if (r.durationMs() > 0) expected = Math.min(expected, r.durationMs() - 500);
         if (!engine.isPlaying()) {
             engine.resume();
             engine.seek(Math.max(0, expected));
             lastSeek = now;
             return;
         }
-        if (Math.abs(engine.positionMs() - expected) > DRIFT_MS && now - lastSeek > 3000) {
+        if (adjust || (Math.abs(engine.positionMs() - expected) > DRIFT_MS && now - lastSeek > 3000)) {
             engine.seek(Math.max(0, expected));
             lastSeek = now;
         }
@@ -362,14 +357,19 @@ public final class ShareClient {
     // --- сообщения сервера ---
 
     private void onMessage(byte[] data) {
-        Minecraft.getInstance().execute(() -> handle(ShareProto.read(data)));
+        Minecraft mc = Minecraft.getInstance();
+        Object sender = mc.getConnection();
+        mc.execute(() -> {
+            if (sender != null && sender == connection && sender == mc.getConnection())
+                handle(ShareProto.read(data));
+        });
     }
 
     private void handle(ShareProto.Msg m) {
         if (m == null) return;
         switch (m.type) {
             case ShareProto.ROSTER -> {
-                available = true;
+                handshake.acknowledge();
                 roster.clear();
                 for (ShareProto.Badge b : m.badges) roster.put(b.id(), b.rgb());
             }
@@ -415,17 +415,23 @@ public final class ShareClient {
             note(T.get("share.joined", m.name), true);
         }
         if (!m.who.equals(host)) return;
+        long now = System.currentTimeMillis();
+        long previous = remote.positionMs() + (remote.playing() ? Math.max(0, now - remoteAt) : 0);
+        if (Math.abs(m.state.positionMs() - previous) > 500 || remote.playing() != m.state.playing()) align = true;
         remote = m.state;
-        remoteAt = System.currentTimeMillis();
-        if (m.state.empty()) return;
-        String key = m.state.key();
-        if (key.equals(playingKey)) return;
+        remoteAt = now;
+        String key = m.state.empty() ? null : m.state.key();
+        if (java.util.Objects.equals(key, playingKey)) return;
+        if (playingKey != null) PlayerController.I.enterShared();
+        long request = ++resolution;
         playingKey = key;
         started = false;
+        align = true;
         lastSeek = 0;
+        if (key == null) return;
         ShareProto.State s = m.state;
         ShareResolver.resolve(s).whenComplete((track, err) -> Minecraft.getInstance().execute(() -> {
-            if (host == null || !key.equals(playingKey)) return;
+            if (host == null || request != resolution || !key.equals(playingKey)) return;
             Track shown = ShareResolver.shown(s);
             if (err != null) MusicPlayerMod.LOGGER.debug("Shared track not resolved: {}", err.getMessage());
             PlayerController.I.playShared(shown, err == null ? track : null);
@@ -434,6 +440,7 @@ public final class ShareClient {
 
     private void stopListening() {
         boolean was = host != null;
+        resolution++;
         host = null;
         joining = null;
         remote = ShareProto.State.NONE;
@@ -444,9 +451,7 @@ public final class ShareClient {
 
     private void reset() {
         if (host != null) stopListening();
-        helloSent = false;
-        available = false;
-        sentRgb = -1;
+        handshake.reset();
         roster.clear();
         invite = null;
         listeners = List.of();

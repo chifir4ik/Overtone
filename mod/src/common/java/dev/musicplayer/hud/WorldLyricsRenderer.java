@@ -3,6 +3,8 @@ package dev.musicplayer.hud;
 import dev.musicplayer.font.LyricFonts;
 import com.mojang.blaze3d.vertex.PoseStack;
 import dev.musicplayer.compat.CameraPos;
+import dev.musicplayer.compat.Canvas;
+import dev.musicplayer.config.PlayerConfig;
 import dev.musicplayer.compat.WorldText;
 import dev.musicplayer.config.HudConfig;
 import dev.musicplayer.controller.PlayerController;
@@ -32,6 +34,7 @@ import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 
 public final class WorldLyricsRenderer {
+   private static final LyricMotion motion = new LyricMotion();
    private static final int ROW_H = 12;
    private static final int MAX_ROW_W = 230;
    private static final float BASE_SCALE = 0.026F;
@@ -55,7 +58,8 @@ public final class WorldLyricsRenderer {
    private static Vec3 lastCam;
    private static float pauseK = 1.0F;
    private static final long SCATTER_HOLD_MS = 3200L;
-   private static boolean seeNow;
+   private static int lastFontStamp=-1;
+   private static HudConfig.WorldScene lastScene;
    private static final long OCCLUSION_CHECK_NS = 150_000_000L;
 
    private WorldLyricsRenderer() {
@@ -75,7 +79,7 @@ public final class WorldLyricsRenderer {
          PlayerController ctl = PlayerController.I;
          if (ctl.current != null && !ctl.idle) {
             List<LyricLine> l = ctl.lyrics;
-            return !l.isEmpty() && l.get(0).timeMs() != Long.MAX_VALUE;
+            return MusicNotes.visible() || !l.isEmpty() && l.get(0).timeMs() != Long.MAX_VALUE;
          } else {
             return false;
          }
@@ -94,10 +98,20 @@ public final class WorldLyricsRenderer {
       }
    }
 
+   public static void stopDemo() {
+      WorldCaptions.stopDemo();
+      extras.removeIf(g -> g.index == -2 || g.index <= -1000);
+   }
+
    public static void demo() {
+      stopDemo();
+      if (Minecraft.getInstance().player == null) return;
+      if(HudConfig.get().worldScene!=HudConfig.WorldScene.MANUAL){
+         WorldCaptions.demo();
+         return;
+      }
       Minecraft mc = Minecraft.getInstance();
       if (mc.font != null) {
-         extras.removeIf(gx -> gx.index == -2 || gx.index <= -1000);
          String text = T.get("world.demo");
          if (HudConfig.get().worldLayout != HudConfig.WorldLayout.SCATTER) {
             WorldLyricsRenderer.Group g = new WorldLyricsRenderer.Group(-2, true, 0L, false);
@@ -151,6 +165,7 @@ public final class WorldLyricsRenderer {
          for (int i = 0; i < src.size(); i++) {
             WorldLyricsRenderer.Word w = new WorldLyricsRenderer.Word();
             w.text = src.get(i).text();
+            w.timed = true;
             w.color = src.get(i).color();
             w.startRel = Math.max(0L, src.get(i).timeMs() - line.timeMs());
             long end = i + 1 < src.size() ? src.get(i + 1).timeMs() - line.timeMs() : Math.min(nextGap - 100L, w.startRel + 1500L);
@@ -192,6 +207,7 @@ public final class WorldLyricsRenderer {
          for (int i = 0; i < src.size(); i++) {
             WorldLyricsRenderer.Word w = new WorldLyricsRenderer.Word();
             w.text = src.get(i).text();
+            w.timed = true;
             w.color = src.get(i).color();
             w.back = true;
             w.startRel = Math.max(0L, src.get(i).timeMs() - line.timeMs());
@@ -417,11 +433,40 @@ public final class WorldLyricsRenderer {
       lastPlayer = mc.player;
       lastCam = cam;
       HudConfig cfg = HudConfig.get();
+      if(lastFontStamp!=LyricFonts.stamp() || lastScene!=cfg.worldScene){
+         lastFontStamp=LyricFonts.stamp();
+         lastScene=cfg.worldScene;
+         groups.clear();
+         scatterLines.clear();
+         debris.clear();
+         notes=null;
+         WorldCaptions.reset();
+      }
       double yaw = Math.toRadians(mc.player.getYRot());
       Font font = mc.font;
+      if(WorldCaptions.preview(pose,out,font,cam,cfg,dt,now)){
+         out.flush();
+         return;
+      }
       if (takesOver()) {
-         drawTrackLyrics(pose, out, font, cam, yaw, cfg, dt, now);
+         if (MusicNotes.visible()) {
+            MusicNotes.update();
+            if(cfg.worldScene==HudConfig.WorldScene.MANUAL){
+               if(notes==null){
+                  notes=new Group(-999,true,0L,false);
+                  addWords(notes,font,SceneText.NOTES.text(),60L);
+                  notes.hold=10000;
+               }
+               draw(pose,out,font,notes,800L,0,cam,yaw,cfg,dt);
+            }else{
+               WorldCaptions.renderNotes(pose,out,font,cam,cfg,dt);
+            }
+         } else {
+            notes=null;
+            drawTrackLyrics(pose, out, font, cam, yaw, cfg, dt, now);
+         }
       } else {
+         WorldCaptions.reset();
          groups.clear();
          scatterLines.clear();
          estInit = false;
@@ -441,7 +486,10 @@ public final class WorldLyricsRenderer {
       out.flush();
    }
 
+   private static Group notes;
    private static void resetState() {
+      WorldCaptions.reset();
+      notes=null;
       groups.clear();
       scatterLines.clear();
       extras.clear();
@@ -453,6 +501,7 @@ public final class WorldLyricsRenderer {
       PlayerController ctl = PlayerController.I;
       List<LyricLine> lines = ctl.lyrics;
       if (lines != lastLines) {
+         WorldCaptions.reset();
          lastLines = lines;
          groups.clear();
          scatterLines.clear();
@@ -476,10 +525,18 @@ public final class WorldLyricsRenderer {
       pauseK = playing ? Math.min(1.0F, pauseK + dt / 0.35F) : Math.max(0.0F, pauseK - dt / 0.6F);
       int cur = LrcParser.currentIndex(lines, pos);
       if (cur < 0) {
+         WorldCaptions.reset();
          groups.clear();
          scatterLines.clear();
       } else {
          long spos = pos - dev.musicplayer.lyrics.TrackLyrics.totalShift();
+         if(cfg.worldScene!=HudConfig.WorldScene.MANUAL){
+            LyricLine line=lines.get(cur);
+            long gap=cur+1<lines.size()?lines.get(cur+1).timeMs()-line.timeMs():5000;
+            if(line.text()!=null)WorldCaptions.render(pose,out,font,cam,cfg,dt,line,cur,spos,Math.max(1,gap),pauseK);
+            return;
+         }
+         WorldCaptions.reset();
          List<WorldLyricsRenderer.Group> active = new ArrayList<>();
          Set<Integer> keep = new HashSet<>();
          boolean scatter = cfg.worldLayout == HudConfig.WorldLayout.SCATTER;
@@ -542,6 +599,10 @@ public final class WorldLyricsRenderer {
                WorldLyricsRenderer.Group gxx = active.get(k);
                if (k < active.size() - 1) {
                   WorldLyricsRenderer.Group newer = active.get(k + 1);
+                  if(cfg.worldLayout==HudConfig.WorldLayout.RIBBON)acc+=12;
+                  else if(cfg.worldLayout==HudConfig.WorldLayout.ARCH || cfg.worldLayout==HudConfig.WorldLayout.VALLEY
+                        || cfg.worldLayout==HudConfig.WorldLayout.SLOPE)
+                     acc+=.105f*Math.abs((newer.maxX-newer.minX)-(gxx.maxX-gxx.minX));
                   acc += (newer.rows + gxx.rows) / 2.0F * 12.0F + 8.0F;
                }
 
@@ -588,7 +649,7 @@ public final class WorldLyricsRenderer {
             g.pz = g.pz + (t.z - g.pz) * a;
          }
 
-         if (cfg.worldExit != HudConfig.WorldExit.FADE && rel >= g.endRel + g.hold) {
+         if (!LyricMotion.inline(cfg.worldExit) && rel >= g.endRel + g.hold) {
             if (!g.shattered) {
                g.shattered = true;
                spawnDebris(g, cam, cfg);
@@ -597,7 +658,7 @@ public final class WorldLyricsRenderer {
             return;
          }
 
-         seeNow = cfg.worldSeeThrough || occluded(g, cam);
+         boolean seeNow = cfg.worldSeeThrough || occluded(g, cam);
          float exit = clamp01((float)(rel - g.endRel - g.hold) / 800.0F);
          float fade = 1.0F - exit * exit;
          if (g.timed) {
@@ -612,9 +673,9 @@ public final class WorldLyricsRenderer {
                g.liftCur = g.liftCur + (stackLift - g.liftCur) * (1.0F - (float)Math.exp(-dt * 6.0));
             }
 
-            float lift = g.liftCur - 14.0F * easeOutCubic(exit);
+            float lift = g.liftCur - (cfg.worldExit==HudConfig.WorldExit.FADE ? 14.0F * easeOutCubic(exit) : 0);
             float s = 0.026F * cfg.worldScale * g.sizeK;
-            double wall = System.nanoTime() / 1.0E9;
+            double wall = g==notes ? 0 : System.nanoTime() / 1.0E9;
             pose.pushPose();
             pose.translate((float)(g.px - cam.x), (float)(g.py - cam.y), (float)(g.pz - cam.z));
             float face = (float)Math.atan2(cam.x - g.px, cam.z - g.pz);
@@ -624,52 +685,139 @@ public final class WorldLyricsRenderer {
             }
 
             pose.scale(s, -s, s);
-            boolean letters = cfg.worldUnit == HudConfig.WorldUnit.LETTERS;
-            float speed = cfg.worldAnimSpeed / 100.0F;
-            float bounce = cfg.worldBounce / 100.0F;
-            int glyphIndex = 0;
-
-            for (int i = 0; i < g.words.size(); i++) {
-               WorldLyricsRenderer.Word w = g.words.get(i);
-               long tw = rel - w.startRel;
-               if (tw >= 0L) {
-                  boolean sungNow = tw < w.durRel;
-                  float sweep = sungNow ? clamp01((float)tw / w.durRel) : 1.0F;
-                  float pulse = sungNow ? 1.0F + 0.09F * (float)Math.sin(Math.PI * tw / w.durRel) : 1.0F;
-                  float bob = (float)Math.sin(wall * 2.2 + g.index * 1.3 + i * 0.7) * 1.3F * bounce;
-                  float baseX = w.x;
-                  float baseY = w.y + lift;
-                  if (!letters) {
-                     float p = clamp01((float)tw * speed / 380.0F);
-                     float cx = baseX + w.w / 2.0F;
-                     int rgb = w.color >= 0 ? own(w.color, sungNow) : color(cfg, g, cx, glyphIndex, sungNow, wall);
-                     if (w.back) rgb = lerpRgb(rgb, 9079446, 0.45F);
-                     drawPiece(pose, out, cfg, w.seq, w.w, cx, baseY + bob * easeOutCubic(p), 0.0F, p, w, i, g.index, wall, pulse, rgb, fade, sungNow);
-                     glyphIndex += w.glyphs.size();
-                  } else {
-                     int n = w.glyphs.size();
-
-                     for (int j = 0; j < n; j++) {
-                        WorldLyricsRenderer.Glyph gl = w.glyphs.get(j);
-                        long tl = tw - (long)j * cfg.worldLetterMs;
-                        if (tl >= 0L) {
-                           float p = clamp01((float)tl * speed / 380.0F);
-                           boolean lit = sungNow && j < Math.ceil(sweep * n);
-                           float cx = baseX + gl.x;
-                           float letterBob = (float)Math.sin(wall * 2.2 + g.index * 1.3 + i * 0.7 + j * 0.25) * 1.3F * bounce;
-                           int rgb = w.color >= 0 ? own(w.color, lit) : color(cfg, g, cx, glyphIndex + j, lit, wall);
-                           if (w.back) rgb = lerpRgb(rgb, 9079446, 0.45F);
-                           drawPiece(pose, out, cfg, gl.seq, gl.w, cx, baseY + letterBob * easeOutCubic(p), 0.0F, p, w, j, g.index * 31 + i, wall, pulse, rgb, fade, lit);
-                        }
-                     }
-
-                     glyphIndex += n;
-                  }
-               }
-            }
-
+            drawWords(pose,out,cfg,g,rel,lift,exit,fade,wall,seeNow);
             pose.popPose();
          }
+      }
+   }
+
+   private static void drawWords(PoseStack pose,WorldText out,HudConfig cfg,Group g,long rel,
+                                 float lift,float exit,float fade,double wall,boolean seeNow){
+      float half=Math.max(1,(g.maxX-g.minX)*.5f);
+      boolean letters = cfg.worldUnit == HudConfig.WorldUnit.LETTERS;
+      float speed = cfg.worldAnimSpeed / 100.0F;
+      float bounce = cfg.worldBounce / 100.0F;
+      boolean flowing=LyricMotion.flowing(cfg.worldAnim);
+      int glyphIndex = 0;
+
+      for (int i = 0; i < g.words.size(); i++) {
+         WorldLyricsRenderer.Word w = g.words.get(i);
+         long tw = rel - w.startRel;
+         if (tw >= 0L) {
+            boolean sungNow = tw < w.durRel;
+            float sweep = sungNow ? clamp01((float)tw / w.durRel) : 1.0F;
+            float pulse = sungNow ? 1.0F + 0.09F * (float)Math.sin(Math.PI * tw / w.durRel) : 1.0F;
+            float bob = (float)Math.sin(wall * 2.2 + g.index * 1.3 + i * 0.7) * 1.3F * bounce;
+            float baseX = w.x;
+            float baseY = w.y + lift - (g==notes ? 11*MusicNotes.lift(i) : 0);
+            boolean karaoke = w.timed && cfg.lyricsWordKaraoke;
+            boolean curved=cfg.worldLayout!=HudConfig.WorldLayout.LINE && cfg.worldLayout!=HudConfig.WorldLayout.SCATTER;
+            if (!letters && !karaoke && !curved) {
+               float p = clamp01((float)tw * speed / 380.0F);
+               float cx = baseX + w.w / 2.0F;
+               int rgb = w.color >= 0 ? own(w.color, sungNow) : color(cfg, g, cx, glyphIndex, sungNow, wall);
+               if (w.back) rgb = lerpRgb(rgb, 9079446, 0.45F);
+               drawPiece(pose, out, cfg, seeNow, w.seq, w.w, cx, baseY + bob * easeOutCubic(p), half, exit, p, w, i, g.index, wall, pulse, rgb, fade, sungNow);
+               glyphIndex += w.glyphs.size();
+            } else {
+               int n = w.glyphs.size();
+
+               // Spread the entrance over a fraction of a syllable, never delay its sung highlight.
+               float step=!letters || karaoke ? 0 : cfg.worldLetterMs;
+               if(flowing && letters)step=Math.min(cfg.worldLetterMs,Math.min(karaoke?90:240,w.durRel*.32f)/Math.max(1,n-1));
+               for (int j = 0; j < n; j++) {
+                  WorldLyricsRenderer.Glyph gl = w.glyphs.get(j);
+                  long tl = tw - Math.round(j*step);
+                  if (tl >= 0L) {
+                     float duration=flowing?Math.min(380f/speed,Math.max(105f,w.durRel*.78f)):380f/speed;
+                     float p = clamp01(tl/duration);
+                     boolean lit = sungNow && (!letters && !karaoke || j < Math.ceil(sweep * n));
+                     float cx = baseX + gl.x;
+                     float letterBob = (float)Math.sin(wall * 2.2 + g.index * 1.3 + i * 0.7 + j * 0.25) * 1.3F * bounce;
+                     int rgb = w.color >= 0 ? own(w.color, lit) : color(cfg, g, cx, glyphIndex + j, lit, wall);
+                     if (karaoke) {
+                        float q = clamp01(sweep * n - j);
+                        int base = w.color >= 0 ? w.color : color(cfg,g,cx,glyphIndex+j,false,wall);
+                        int bright = lerpRgb(base,0xFFFFFF,0.42F);
+                        rgb = lerpRgb(lerpRgb(base,0x303038,0.54F),bright,q*q*(3-2*q));
+                     }
+                     if (w.back) rgb = lerpRgb(rgb, 9079446, 0.45F);
+                     drawPiece(pose, out, cfg, seeNow, gl.seq, gl.w, cx, baseY + letterBob * easeOutCubic(p), half, exit, p, w, j, g.index * 31 + i, wall, pulse, rgb, fade, lit);
+                  }
+               }
+
+               glyphIndex += n;
+            }
+         }
+      }
+   }
+
+   /** Project the same local word transforms into the settings row, without spawning anything in the level. */
+   public static final class StandardPreview extends WorldText {
+      private final PoseStack pose = new PoseStack();
+      private final Group line = new Group(-2, false, 0, false);
+      private final Font font;
+      private Canvas canvas;
+      private float halfWidth, halfHeight, distance;
+
+      public StandardPreview(Font font, String text) {
+         this.font = font;
+         addWords(line, font, text, 330);
+      }
+
+      public void draw(Canvas target, HudConfig cfg, float centerX, float centerY, int width, int height, long elapsed) {
+         float em = LyricFonts.active() ? Math.max(10, PlayerConfig.get().lyricFontSize) : 10;
+         float scale = Math.min(Math.min(1.15f, cfg.worldScale), Math.min((width-10)/Math.max(1,line.maxX-line.minX),
+                 (height-4)/(em+6)));
+         halfWidth = width/(2*scale);
+         halfHeight = height/(2*scale);
+         distance = cfg.worldDistance/(BASE_SCALE*cfg.worldScale);
+         int delay = cfg.worldUnit==HudConfig.WorldUnit.LETTERS ? cfg.worldLetterMs : 0;
+         long settle = 0;
+         boolean scatter = cfg.worldLayout==HudConfig.WorldLayout.SCATTER;
+         for (int i=0;i<line.words.size();i++) {
+            Word w = line.words.get(i);
+            w.startRel = (scatter?520L:330L)*i;
+            w.y = scatter ? ((i&1)==0?-2:2) : 0;
+            settle = Math.max(settle, w.startRel + (w.glyphs.size()-1L)*delay);
+         }
+         settle += Math.round(38000f / cfg.worldAnimSpeed);
+         long rel = elapsed % (settle+1550);
+         float fade = clamp01((settle+1550-rel)/260f);
+         canvas = target;
+         canvas.pushMatrix();
+         try {
+            canvas.translate(centerX,centerY);
+            canvas.scale(scale,scale);
+            drawWords(pose,this,cfg,line,rel,0,0,fade,elapsed*.001,false);
+         } finally {
+            canvas.popMatrix();
+            canvas = null;
+         }
+      }
+
+      @Override public void rotateY(PoseStack p,float angle){p.last().pose().rotateY(angle);}
+      @Override public void rotateZ(PoseStack p,float angle){p.last().pose().rotateZ(angle);}
+
+      @Override public void text(PoseStack p,float x,float y,FormattedCharSequence text,boolean shadow,boolean through,int color){
+         var m=p.last().pose();
+         float proj=distance/Math.max(distance*.5f,distance-m.m32());
+         float cx=m.m30()*proj,cy=m.m31()*proj;
+         if ((color>>>24)<5 || Math.abs(cx)>halfWidth || Math.abs(cy)>halfHeight) return;
+         float sx=(float)Math.hypot(m.m00(),m.m01())*proj;
+         float sy=(float)Math.hypot(m.m10(),m.m11())*proj;
+         if(sx<.025f || sy<.025f)return;
+         // Keep overshoots inside this row, including the larger user fonts.
+         float edge=Math.min(halfHeight-Math.abs(cy),halfWidth-Math.abs(cx));
+         int alpha=Math.round((color>>>24)*clamp01(edge/5f));
+         if(alpha<5)return;
+         canvas.pushMatrix();
+         canvas.translate(cx,cy);
+         canvas.rotate((float)Math.atan2(m.m01(),m.m00()));
+         canvas.scale(sx,sy);
+         canvas.translate(x,y);
+         canvas.textSeq(font,text,0,0,alpha<<24|color&0xffffff,shadow);
+         canvas.popMatrix();
       }
    }
 
@@ -681,11 +829,13 @@ public final class WorldLyricsRenderer {
       PoseStack pose,
       WorldText out,
       HudConfig cfg,
+      boolean seeNow,
       FormattedCharSequence seq,
       int width,
       float cx,
       float cy,
-      float cz,
+      float half,
+      float exit,
       float p,
       WorldLyricsRenderer.Word w,
       int j,
@@ -698,9 +848,14 @@ public final class WorldLyricsRenderer {
    ) {
       float e = easeOutCubic(p);
       float alpha = Math.min(1.0F, p * 1.8F) * fade;
-      float k = pulse;
-      float rotY = 0.0F;
-      float rotZ = 0.0F;
+      motion.place(cfg.worldLayout,cx,half,wall);
+      motion.animate(cfg.worldAnim,cfg.worldExit,p,exit,j+seed,half,wall);
+      cx=motion.x;
+      cy+=motion.y;
+      float cz=motion.z;
+      float k=pulse*motion.size;
+      float rotY=motion.yaw;
+      float rotZ=motion.roll;
       switch (cfg.worldAnim) {
          case FLY:
             cx += w.sx * (1.0F - e) * 0.5F;
@@ -726,7 +881,7 @@ public final class WorldLyricsRenderer {
             k *= p < 0.25F ? 1.25F - p : 1.0F;
             break;
          case SPIN:
-            rotY = (float)(Math.PI * 0.5 * (1.0F - easeOutBack(p)));
+            rotY += (float)(Math.PI * 0.5 * (1.0F - easeOutBack(p)));
             k *= 0.7F + 0.3F * e;
             break;
          case GLITCH:
@@ -752,7 +907,16 @@ public final class WorldLyricsRenderer {
 
          pose.scale(k, k, k);
          float x0 = -width / 2.0F;
+         float shine=LyricMotion.shine(p,cfg.worldFinish);
+         if(shine>0 && !(w.timed && cfg.lyricsWordKaraoke && !lit))rgb=lerpRgb(rgb,0xffffff,shine);
+         boolean ink=cfg.worldFinish!=HudConfig.WorldFinish.PLAIN;
          boolean glow = cfg.worldGlow == HudConfig.WorldGlow.ALL || cfg.worldGlow == HudConfig.WorldGlow.SUNG && lit;
+         boolean separate=(glow || ink) && LyricFonts.active();
+         boolean seeEffects=seeNow && !separate;
+         if(separate){
+            pose.pushPose();
+            pose.translate(0,0,WorldText.behind(pose));
+         }
          if (glow && cfg.worldGlowStrength > 0) {
             // soft glow: two rings of faint copies around the glyph, brightest close in
             float r = cfg.worldGlowSize / 100.0F;
@@ -760,15 +924,29 @@ public final class WorldLyricsRenderer {
             int inner = Math.round(alpha * cfg.worldGlowStrength * 0.9F);
             int outer = Math.round(alpha * cfg.worldGlowStrength * 0.4F);
 
-            for (int d = 0; d < 8; d++) {
-               double a = d * Math.PI / 4.0;
+            int rays=ink?4:8;
+            for (int d = 0; d < rays; d++) {
+               double a = d * Math.PI * 2 / rays;
                float ox = (float)Math.cos(a);
                float oy = (float)Math.sin(a);
-               out.text(pose, x0 + ox * 0.6F * r, -4.5F + oy * 0.6F * r, seq, false, seeNow, inner << 24 | glowRgb);
-               out.text(pose, x0 + ox * 1.3F * r, -4.5F + oy * 1.3F * r, seq, false, seeNow, outer << 24 | glowRgb);
+               out.text(pose, x0 + ox * 0.6F * r, -4.5F + oy * 0.6F * r, seq, false, seeEffects, inner << 24 | glowRgb);
+               out.text(pose, x0 + ox * 1.3F * r, -4.5F + oy * 1.3F * r, seq, false, seeEffects, outer << 24 | glowRgb);
             }
          }
 
+         if(ink){
+            int edge=Math.round(alpha*(cfg.worldFinish==HudConfig.WorldFinish.INK?224:168))<<24 | 0x100f22;
+            float d=cfg.worldFinish==HudConfig.WorldFinish.INK?.78f:.54f;
+            out.text(pose,x0-d,-4.5f,seq,false,seeEffects,edge);
+            out.text(pose,x0+d,-4.5f,seq,false,seeEffects,edge);
+            out.text(pose,x0,-4.5f-d,seq,false,seeEffects,edge);
+            out.text(pose,x0,-4.5f+d,seq,false,seeEffects,edge);
+            if(cfg.worldFinish==HudConfig.WorldFinish.NEON){
+               int trail=Math.round(alpha*140)<<24 | lerpRgb(rgb,0x281248,.48f);
+               out.text(pose,x0+.65f,-3.35f,seq,false,seeEffects,trail);
+            }
+         }
+         if(separate)pose.popPose();
          int argb = Math.round(alpha * 255.0F) << 24 | rgb & 16777215;
          // Без глубины текст «сквозь блоки» затирается полупрозрачными слоями (вода, портал, листва), поэтому
          // видимую часть сначала рисуем обычным текстом: он пишет глубину и защищает её.
@@ -776,7 +954,7 @@ public final class WorldLyricsRenderer {
             out.text(pose, x0, -4.5F, seq, false, false, argb);
          }
 
-         out.shadowed(pose, x0, -4.5F, seq, cfg.worldShadow && !glow, seeNow, argb);
+         out.shadowed(pose, x0, -4.5F, seq, cfg.worldShadow && !glow && !ink, seeNow, argb);
          pose.popPose();
       }
    }
@@ -805,14 +983,17 @@ public final class WorldLyricsRenderer {
                d.w = gl.w;
                d.s = s;
                d.mode = cfg.worldExit;
-               d.x = g.px + cos * lx * s;
-               d.y = g.py - ly * s;
-               d.z = g.pz - sin * lx * s;
+               motion.place(cfg.worldLayout,lx,spanX*.5f,wall);
+               d.x = g.px + (cos * motion.x + sin * motion.z) * s;
+               d.y = g.py - (ly+motion.y) * s;
+               d.z = g.pz + (cos * motion.z - sin * motion.x) * s;
+               d.roll = -motion.roll;
                d.yaw = face;
                d.rgb = w.color >= 0 ? w.color : color(cfg, g, lx, glyphIndex, false, wall);
                glyphIndex++;
                d.restYaw = face + (rnd.nextFloat() - 0.5F) * 0.9F;
-               d.ground = level == null ? d.y - 64.0 : groundBelow(level, d.x, d.y, d.z);
+               d.ground = level != null && (d.mode==HudConfig.WorldExit.FALL || d.mode==HudConfig.WorldExit.SHATTER)
+                       ? groundBelow(level,d.x,d.y,d.z) : d.y-64;
                switch (d.mode) {
                   case FALL:
                      d.delay = k * stagger;
@@ -1188,6 +1369,7 @@ public final class WorldLyricsRenderer {
       /** Свой цвет слова из редактора текста (RGB) или -1. */
       int color = -1;
       /** Слово бэк-вокала: рисуется приглушённым. */
+      boolean timed;
       boolean back;
       FormattedCharSequence seq;
       List<WorldLyricsRenderer.Glyph> glyphs = List.of();

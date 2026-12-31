@@ -313,10 +313,10 @@ public final class SoundCloudProvider implements MusicProvider, ReserveSource {
         if (art.isEmpty()) art = str(user, "avatar_url");
         String cover = art.isEmpty() ? null : art.replace("-large.", "-t500x500.");
         long duration = o.has("duration") && !o.get("duration").isJsonNull() ? o.get("duration").getAsLong() : 0;
-        return new Track(String.valueOf(o.get("id").getAsLong()), title, artist, null, duration, cover, Platform.SOUNDCLOUD.id);
+        return new Track(String.valueOf(o.get("id").getAsLong()), title, artist, null, duration, cover, Platform.SOUNDCLOUD.id, str(o,"genre"),null);
     }
 
-    @Override public CompletableFuture<Void> play(Track t) {
+    @Override public synchronized CompletableFuture<Void> play(Track t) {
         int my = generation.incrementAndGet();
         engine.stop();
         return Background.run(() -> {
@@ -628,6 +628,10 @@ public final class SoundCloudProvider implements MusicProvider, ReserveSource {
             s = s.substring(0, end);
         }
         return s.replaceFirst("(?i)^(oauth|bearer)\\s+", "").replace("\"", "").trim();
+    }
+
+    @Override public synchronized AudioEngine.Tail detachForFade() {
+        return engine.detach();
     }
 
     @Override public synchronized void stop() {

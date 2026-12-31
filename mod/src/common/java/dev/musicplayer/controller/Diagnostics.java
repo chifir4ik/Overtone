@@ -12,15 +12,13 @@ import java.nio.charset.StandardCharsets;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Locale;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * Отчёт для «Скопировать логи»: окружение, настройки звука, какие площадки подключены и последние строки лога.
  * Имён аккаунтов, токенов и cookie в отчёте нет.
  */
 public final class Diagnostics {
-    private static final Pattern VERSION = Pattern.compile("(?m)\"?version\"?\\s*[:=]\\s*\"([^\"$]+)\"");
+    private static final String VERSION = readVersion();
 
     private Diagnostics() {}
 
@@ -53,6 +51,7 @@ public final class Diagnostics {
         sb.append('\n');
 
         PlayerController pc = PlayerController.I;
+        if (c.ymRemote) sb.append("Ynison: ").append(pc.yandex.remote.statusKey()).append('\n');
         sb.append("accounts:");
         for (Platform p : Platform.values()) {
             MusicProvider mp = pc.provider(p);
@@ -78,14 +77,15 @@ public final class Diagnostics {
         MusicPlayerMod.LOGGER.info("Diagnostics copied ({} chars)", r.length());
     }
 
-    public static String modVersion() {
-        for (String res : new String[]{"fabric.mod.json", "META-INF/neoforge.mods.toml"}) {
-            try (InputStream in = MusicPlayerMod.class.getClassLoader().getResourceAsStream(res)) {
-                if (in == null) continue;
-                Matcher m = VERSION.matcher(new String(in.readAllBytes(), StandardCharsets.UTF_8));
-                if (m.find()) return m.group(1);
-            } catch (Exception ignored) {}
-        }
+    public static String modVersion() { return VERSION; }
+
+    private static String readVersion() {
+        try (InputStream in = MusicPlayerMod.class.getResourceAsStream("/dev/musicplayer/version.txt")) {
+            if (in != null) {
+                String version = new String(in.readAllBytes(), StandardCharsets.UTF_8).strip();
+                if (!version.isEmpty() && !version.contains("$")) return version;
+            }
+        } catch (java.io.IOException ignored) {}
         return "?";
     }
 

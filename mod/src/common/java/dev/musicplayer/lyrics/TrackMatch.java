@@ -15,39 +15,33 @@ final class TrackMatch {
 
     enum Level {
         NONE,
-        /** Название то же, исполнитель отличается (типично для SoundCloud, где «исполнитель» — это имя канала). */
-        LOOSE,
         FULL
     }
 
     record Query(String title, String artist) {}
 
     private static final Pattern ARTIST_DASH_TITLE = Pattern.compile("^(.+?)\\s+[-–—]\\s+(.+)$");
-    private static final String SPLIT = ",|&| feat\\.| ft\\.| x ";
+    private static final String SPLIT = ",| & | feat\\.| ft\\.| x ";
 
     /** Как есть, плюс разбор заголовка вида «Исполнитель - Название», который на SoundCloud пишут вместо тегов. */
     static List<Query> queries(Track t) {
         List<Query> out = new ArrayList<>();
         out.add(new Query(t.title(), t.artist()));
         Matcher m = ARTIST_DASH_TITLE.matcher(t.title() == null ? "" : t.title());
-        if (m.matches()) out.add(new Query(m.group(2).trim(), m.group(1).trim()));
+        if (m.matches() && ("soundcloud".equals(t.provider()) || "youtube".equals(t.provider()) || "local".equals(t.provider()))) out.add(new Query(m.group(2).trim(), m.group(1).trim()));
         return out;
     }
 
     static Level level(String foundTitle, String foundArtist, Track t) {
-        Level best = Level.NONE;
         for (Query q : queries(t)) {
             if (!titleOk(foundTitle, q.title())) continue;
             if (artistOk(foundArtist, q.artist())) return Level.FULL;
-            if (norm(cleanTitle(foundTitle)).equals(norm(cleanTitle(q.title())))) best = Level.LOOSE;
         }
-        return best;
+        return Level.NONE;
     }
 
-    /** Допустимая разница длительностей, с. У LOOSE строже, потому что исполнителю уже не верим. */
     static boolean durationFits(double diff, double max, Level level) {
-        if (level == Level.LOOSE) return !Double.isNaN(diff) && diff <= Math.min(max, 3);
-        return Double.isNaN(diff) || diff <= max;
+        return level == Level.FULL && (Double.isNaN(diff) || diff <= max);
     }
 
     static double durationDiff(double foundSeconds, Track t) {
@@ -69,26 +63,30 @@ final class TrackMatch {
     }
 
     static boolean titleOk(String found, String wanted) {
-        return similar(norm(cleanTitle(found)), norm(cleanTitle(wanted))) || similar(norm(found), norm(wanted));
-    }
-
-    /** Совпадает хотя бы один из исполнителей трека (в списке «A, B & C»). */
-    static boolean artistOk(String found, String wanted) {
-        String f = norm(found);
-        if (f.isEmpty()) return false;
-        for (String name : (wanted == null ? "" : wanted).split(SPLIT)) {
-            String n = norm(name);
-            if (!n.isEmpty() && similar(f, n)) return true;
-        }
-        return similar(f, norm(wanted));
-    }
-
-    /** Равны, либо одна строка входит в другую и не короче её половины («Звезда» ≠ «Звезда по имени Солнце»). */
-    private static boolean similar(String a, String b) {
+        String a = norm(found), b = norm(wanted);
         if (a.isEmpty() || b.isEmpty()) return false;
         if (a.equals(b)) return true;
-        String shorter = a.length() <= b.length() ? a : b, longer = shorter == a ? b : a;
-        return longer.contains(shorter) && shorter.length() * 2 >= longer.length();
+        if (tempo(found) != tempo(wanted)) return false;
+        return norm(baseTitle(found)).equals(norm(baseTitle(wanted))) && !norm(baseTitle(found)).isEmpty();
+    }
+
+    private static String baseTitle(String title) {
+        return title.replaceAll("(?iu)\\s*[(\\[]?(?:feat\\.?|ft\\.?|featuring)\\s+.*$", "")
+                .replaceAll("(?iu)\\s*[(\\[]?(?:official (?:music )?(?:video|audio)|lyrics?|remastered(?: \\d{4})?)[)\\]]?$", "").strip();
+    }
+
+    private static String artistKey(String name) {
+        return norm(java.text.Normalizer.normalize(name==null?"":name,java.text.Normalizer.Form.NFKC)).replace(" ","");
+    }
+
+    static boolean artistOk(String found, String wanted) {
+        String expected = artistKey(wanted);
+        if (expected.isEmpty() || norm(found).isEmpty()) return false;
+        if (expected.equals(artistKey(found))) return true;
+        String primary = artistKey(firstArtist(wanted));
+        for (String part : found.split("(?i)" + SPLIT))
+            if (!primary.isEmpty() && primary.equals(artistKey(part))) return true;
+        return false;
     }
 
     private static boolean hasCyrillic(String s) {
@@ -104,7 +102,7 @@ final class TrackMatch {
 
     static String firstArtist(String artist) {
         if (artist == null) return "";
-        String a = artist.split(SPLIT)[0].trim();
+        String a = artist.split("(?i)" + SPLIT,2)[0].trim();
         return a.isEmpty() ? artist : a;
     }
 

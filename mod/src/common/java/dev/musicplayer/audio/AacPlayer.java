@@ -11,7 +11,7 @@ public final class AacPlayer extends StreamPlayer {
 
     private static Source open(byte[] raw, long startMs) throws Exception {
         Mp4Audio mp4 = Mp4Audio.parse(raw);
-        return new AacSource(mp4, startMs);
+        return mp4.lossless() ? new AlacSource(mp4, startMs) : new AacSource(mp4, startMs);
     }
 
     private static final class AacSource implements Source {
@@ -31,7 +31,7 @@ public final class AacPlayer extends StreamPlayer {
             int target = mp4.indexAt(startMs);
             next = Math.max(0, target - 1);
             primed = next == target;
-            decodeNext();
+            if (!decodeNext()) throw new java.io.IOException(dev.musicplayer.util.T.get("err.no_frames"));
             format = new AudioFormat(pcm.getSampleRate(), 16, pcm.getChannels(), true, false);
         }
 

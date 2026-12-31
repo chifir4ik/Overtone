@@ -77,9 +77,22 @@ public final class FontPack {
         Path dir = packDir();
         Path fontDir = dir.resolve("assets").resolve(MusicPlayerMod.MOD_ID).resolve("font");
         Files.createDirectories(fontDir);
-        Path tmp = fontDir.resolve("lyrics_user.ttf.part");
-        Files.copy(entry.file(), tmp, StandardCopyOption.REPLACE_EXISTING);
-        Files.move(tmp, fontDir.resolve("lyrics_user.ttf"), StandardCopyOption.REPLACE_EXISTING);
+        Path target = fontDir.resolve("lyrics_user.ttf");
+        Path tmp = Files.createTempFile(fontDir, "lyrics-", ".part");
+        try {
+            // Copy bytes only. Windows system fonts often carry the DOS read-only flag.
+            try (var in = Files.newInputStream(entry.file()); var out = Files.newOutputStream(tmp)) {
+                in.transferTo(out);
+            }
+            if (Files.isRegularFile(target, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                var dos = Files.getFileAttributeView(target, java.nio.file.attribute.DosFileAttributeView.class,
+                        java.nio.file.LinkOption.NOFOLLOW_LINKS);
+                if (dos != null && dos.readAttributes().isReadOnly()) dos.setReadOnly(false);
+            }
+            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(tmp);
+        }
 
         JsonObject ttf = new JsonObject();
         ttf.addProperty("type", "ttf");
@@ -125,7 +138,11 @@ public final class FontPack {
             List<String> selected = new ArrayList<>(repo.getSelectedIds());
             if (!selected.contains(ID)) selected.add(ID);
             repo.setSelected(selected);
-            if (!mc.options.resourcePacks.contains(ID)) mc.options.resourcePacks.add(ID);
+            if (!mc.options.resourcePacks.contains(ID)) {
+                var enabled = new ArrayList<>(mc.options.resourcePacks);
+                enabled.add(ID);
+                mc.options.resourcePacks = enabled;
+            }
             mc.options.save();
             PlayerConfig c = PlayerConfig.get();
             c.lyricFont = fontId;
@@ -150,7 +167,9 @@ public final class FontPack {
             List<String> selected = new ArrayList<>(repo.getSelectedIds());
             boolean was = selected.remove(ID);
             if (was) repo.setSelected(selected);
-            boolean listed = mc.options.resourcePacks.remove(ID);
+            var enabled = new ArrayList<>(mc.options.resourcePacks);
+            boolean listed = enabled.remove(ID);
+            if (listed) mc.options.resourcePacks = enabled;
             if (listed) mc.options.save();
             if (was || listed) {
                 reload(mc);   // шрифт ещё сидит в загруженных ресурсах; файлы удалим после перезагрузки

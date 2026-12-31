@@ -66,10 +66,20 @@ public final class LyricsService {
         CompletableFuture<List<LyricLine>> running = RUNNING.putIfAbsent(t, mine);
         if (running != null) return running;
         LyricsIo.run(() -> {
+            List<LyricLine> pinned = LyricsCache.selected(t);
+            if (!pinned.isEmpty()) return pinned;
             List<LyricLine> hit = LyricsCache.get(t);
             return LrcParser.isPaywall(hit) ? List.<LyricLine>of() : hit;   // старый кэш с просьбой о подписке не годится
         }).thenCompose(cached -> {
-            if (!cached.isEmpty()) return done(cached);
+            if (!cached.isEmpty()) {
+                if (isSynced(cached) || !PlayerConfig.get().onlineLyrics || !LyricsCache.selected(t).isEmpty()) return done(cached);
+                return LrcLibClient.fetch(t).completeOnTimeout(List.of(),LRCLIB_TIMEOUT_SECONDS,TimeUnit.SECONDS)
+                        .exceptionally(e -> List.of()).thenApply(found -> {
+                            if (!isSynced(found)) return cached;
+                            LyricsCache.put(t,found);
+                            return found;
+                        });
+            }
             // недавно уже искали и точно ничего нет: повторные попытки не должны снова дёргать сеть
             if (LyricsCache.missing(t)) return done(List.<LyricLine>of());
             return search(t, source, ahead);

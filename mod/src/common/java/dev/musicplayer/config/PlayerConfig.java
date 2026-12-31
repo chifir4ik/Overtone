@@ -17,6 +17,16 @@ public final class PlayerConfig {
 
     public boolean syncAccent = true;
     /** Свой цвет кнопки «Моя волна»; выключено — переливающаяся палитра по умолчанию. */
+    public enum YmQuality { HQ, LOSSLESS, NQ }
+    public enum YmMood { ALL, FUN, ACTIVE, CALM, SAD }
+    public enum YmMix { DEFAULT, FAVORITE, POPULAR, DISCOVER }
+    public enum YmLanguage { ANY, RUSSIAN, NOT_RUSSIAN, WITHOUT_WORDS }
+    public volatile YmQuality ymQuality = YmQuality.HQ;
+    public YmMood ymMood = YmMood.ALL;
+    public YmMix ymMix = YmMix.DEFAULT;
+    public YmLanguage ymLanguage = YmLanguage.ANY;
+    public boolean ymTune, ymRemote, ymAdaptive;
+    public String ymDevice = java.util.UUID.randomUUID().toString().replace("-", "").substring(0, 12);
     public boolean waveCustom = false;
     public HudConfig.Accent waveAccent = HudConfig.Accent.RASPBERRY;
     public HudConfig.Accent accent = HudConfig.Accent.RASPBERRY;
@@ -91,6 +101,18 @@ public final class PlayerConfig {
 
     public boolean prefetch = true;
     public int prefetchCount = 4;
+    public volatile boolean crossfade, equalizer, normalize, translateLyrics;
+    public enum Translator { MYMEMORY, GOOGLE, LOCAL }
+    public volatile Translator translator=Translator.MYMEMORY;
+    public boolean musicNotes = true, smoothLyrics = true, localStats = true;
+    public int fadeSeconds = 5;
+    public volatile int[] eqDb = new int[10];
+
+    public void setBand(int i,int db) {
+        int[] values=eqDb.clone();
+        values[i]=Math.max(-12,Math.min(12,db));
+        eqDb=values;
+    }
     public boolean diskCache = true;
 
     /**
@@ -162,7 +184,14 @@ public final class PlayerConfig {
         PlayerConfig c = null;
         try {
             Path p = path();
-            if (Files.exists(p)) c = GSON.fromJson(Files.readString(p, StandardCharsets.UTF_8), PlayerConfig.class);
+            if (Files.exists(p)) {
+                var raw=com.google.gson.JsonParser.parseString(Files.readString(p,StandardCharsets.UTF_8)).getAsJsonObject();
+                c=GSON.fromJson(raw,PlayerConfig.class);
+                if (!raw.has("translator")) {
+                    if (raw.has("localTranslation") && raw.get("localTranslation").getAsBoolean()) c.translator=Translator.LOCAL;
+                    else if (c.translateLyrics) c.translator=Translator.GOOGLE;
+                }
+            }
         } catch (Exception ignored) {}
         if (c == null) c = new PlayerConfig();
         c.sanitize();
@@ -171,7 +200,13 @@ public final class PlayerConfig {
 
     private void sanitize() {
         PlayerConfig d = new PlayerConfig();
+        if (translator==null) {translator=Translator.MYMEMORY;translateLyrics=false;}
         if (accent == null) accent = d.accent;
+        if (ymQuality == null) ymQuality = d.ymQuality;
+        if (ymMood == null) ymMood = d.ymMood;
+        if (ymMix == null) ymMix = d.ymMix;
+        if (ymLanguage == null) ymLanguage = d.ymLanguage;
+        if (ymDevice == null || ymDevice.isBlank()) ymDevice = d.ymDevice;
         if (waveAccent == null) waveAccent = d.waveAccent;
         if (customAccent < 0 || customAccent > 0xFFFFFF) customAccent = -1;
         if (audioDevice == null) audioDevice = "";
@@ -194,6 +229,9 @@ public final class PlayerConfig {
         tint = Math.max(0, Math.min(3, tint));
         dim = Math.max(0, Math.min(100, dim));
         windowOpacity = Math.max(20, Math.min(100, windowOpacity));
+        fadeSeconds=Math.max(1,Math.min(12,fadeSeconds));
+        if(eqDb==null || eqDb.length!=10) eqDb=new int[10];
+        for(int i=0;i<10;i++) setBand(i,eqDb[i]);
         prefetchCount = Math.max(1, Math.min(8, prefetchCount));
         cornerRadius = Math.max(0, Math.min(16, cornerRadius));
         if (lyricFont == null) lyricFont = "";
@@ -203,12 +241,13 @@ public final class PlayerConfig {
         lyricFontShiftY = Math.max(-8f, Math.min(8f, lyricFontShiftY));
     }
 
-    public void save() {
+    public synchronized void save() {
         try {
             Path p = path();
-            Files.createDirectories(p.getParent());
-            Files.writeString(p, GSON.toJson(this), StandardCharsets.UTF_8);
-        } catch (Exception ignored) {}
+            ConfigFile.write(p, GSON.toJson(this));
+        } catch (Exception e) {
+            dev.musicplayer.MusicPlayerMod.LOGGER.warn("Could not save PlayerConfig", e);
+        }
     }
 
     /** Идёт ли сейчас снег: режим «по сезону» включает его с 1 декабря по 15 января. */

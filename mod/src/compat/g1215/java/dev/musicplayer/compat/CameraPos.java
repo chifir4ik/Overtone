@@ -11,4 +11,9 @@ public final class CameraPos {
         var renderer = Minecraft.getInstance().gameRenderer;
         return renderer == null ? null : renderer.getMainCamera().getPosition();
     }
+
+    public static org.joml.Quaternionf rotation() {
+        var renderer = Minecraft.getInstance().gameRenderer;
+        return renderer == null ? null : renderer.getMainCamera().rotation();
+    }
 }

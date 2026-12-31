@@ -158,6 +158,24 @@ final class ContainerTags {
         Comments c = new Comments();
         long[] dur = {0};
         atoms(ch, 0, ch.size(), c, dur, 0);
+        // Fragmented M4A commonly sets mvhd.duration to zero. Read only timing tables.
+        if (dur[0] <= 0) {
+            var headers = new ByteArrayOutputStream();
+            long length = ch.size();
+            for (long pos = 0; pos <= length - 8; ) {
+                ByteBuffer box = ByteBuffer.wrap(bytes(ch, pos, 8));
+                long size = Integer.toUnsignedLong(box.getInt());
+                int type = box.getInt();
+                if (size == 1) size = ByteBuffer.wrap(bytes(ch, pos + 8, 8)).getLong();
+                if (size < 8 || size > length - pos) break;
+                if (type == 0x6d6f6f76 || type == 0x6d6f6f66) { // moov, moof
+                    if (size > MAX_META - headers.size()) return Info.NONE;
+                    headers.write(bytes(ch, pos, (int) size));
+                }
+                pos += size;
+            }
+            dur[0] = dev.musicplayer.audio.Mp4Audio.durationFromHeaders(headers.toByteArray());
+        }
         return new Info(dur[0], c.tags());
     }
 
@@ -175,7 +193,7 @@ final class ContainerTags {
             } else if (size == 0) {
                 size = to - p;
             }
-            if (size < hdr || p + size > to) return;
+            if (size < hdr || size > to - p) return;
             long body = p + hdr, end = p + size;
             switch (type) {
                 case "moov", "udta", "ilst" -> atoms(ch, body, end, c, dur, depth + 1);

@@ -62,8 +62,10 @@ public final class LrcLibClient {
         IOException failed = null;
 
         Set<String> searches = new LinkedHashSet<>();
+        if (!clean.equals(t.title())) searches.add("track_name="+enc(t.title())+"&artist_name="+enc(TrackMatch.firstArtist(t.artist())));
         for (Query q : queries) searches.add("q=" + enc(TrackMatch.cleanTitle(q.title()) + " " + TrackMatch.firstArtist(q.artist())));
         // исполнитель в базе мог быть записан иначе: ищем по одному названию, а совпадение решает сверка
+        searches.add("track_name="+enc(clean)+"&artist_name="+enc(TrackMatch.firstArtist(t.artist())));
         searches.add("track_name=" + enc(clean));
 
         List<LyricLine> plainFallback = List.of();
@@ -106,7 +108,7 @@ public final class LrcLibClient {
     /** null — такого нет (404). Сбой сети, пауза или пролистанный трек — исключение. */
     private static String get(String url, Track t) throws IOException, InterruptedException {
         for (int attempt = 0; ; attempt++) {
-            if (!LyricsService.wanted(t)) throw new Unreachable("track skipped", true);
+            if (t != null && !LyricsService.wanted(t)) throw new Unreachable("track skipped", true);
             if (paused()) throw new Unreachable("LRCLIB paused", true);
             long sent = System.currentTimeMillis();
             try {
@@ -150,7 +152,7 @@ public final class LrcLibClient {
     private record Candidate(List<LyricLine> lines, boolean synced, double diff) {
         boolean betterThan(Candidate o) {
             if (synced != o.synced) return synced;
-            return Double.compare(Double.isNaN(diff) ? 0 : diff, Double.isNaN(o.diff) ? 0 : o.diff) < 0;
+            return Double.compare(Double.isNaN(diff) ? Double.MAX_VALUE : diff, Double.isNaN(o.diff) ? Double.MAX_VALUE : o.diff) < 0;
         }
     }
 
@@ -159,7 +161,7 @@ public final class LrcLibClient {
         Level level = TrackMatch.level(str(o, "trackName"), str(o, "artistName"), t);
         if (level == Level.NONE) return null;
 
-        double seconds = o.has("duration") && !o.get("duration").isJsonNull() ? o.get("duration").getAsDouble() : 0;
+        double seconds = duration(o);
         double diff = TrackMatch.durationDiff(seconds, t);
 
         List<LyricLine> synced = hasText(o, "syncedLyrics") ? LrcParser.parse(o.get("syncedLyrics").getAsString()) : List.of();
@@ -175,8 +177,70 @@ public final class LrcLibClient {
         return null;
     }
 
+    public record Version(String id,String title,String artist,String album,long seconds,boolean synced,
+                          boolean match,List<LyricLine> lines) {}
+
+    public static CompletableFuture<List<Version>> versions(Track t,String query) {
+        return CompletableFuture.supplyAsync(() -> {
+            Set<String> searches=new LinkedHashSet<>();
+            if (!query.isBlank()) searches.add("q="+enc(query.strip()));
+            else {
+                for (Query q:TrackMatch.queries(t)) {
+                    String artist=TrackMatch.firstArtist(q.artist());
+                    searches.add("track_name="+enc(q.title())+"&artist_name="+enc(artist));
+                    searches.add("q="+enc(TrackMatch.cleanTitle(q.title())+" "+artist));
+                }
+                searches.add("track_name="+enc(TrackMatch.cleanTitle(t.title())));
+            }
+            Map<String,Version> all=new java.util.LinkedHashMap<>();
+            Exception failure=null;
+            for (String search:searches) {
+                try {
+                    String raw=get("https://lrclib.net/api/search?"+search,null);
+                    if(raw!=null) collect(JsonParser.parseString(raw).getAsJsonArray(),t,all);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new java.util.concurrent.CompletionException(e);
+                } catch (IOException | RuntimeException e) { failure=e; }
+            }
+            if(all.isEmpty() && failure!=null) throw new java.util.concurrent.CompletionException(failure);
+            return all.values().stream().sorted(java.util.Comparator
+                    .comparing((Version v) -> !v.match()).thenComparing(v -> !v.synced())
+                    .thenComparingDouble(v -> TrackMatch.durationDiff(v.seconds(),t))).toList();
+        });
+    }
+
+    private static void collect(JsonArray arr,Track t,Map<String,Version> all) {
+        for(JsonElement el:arr) {
+            if(!el.isJsonObject()) continue;
+            JsonObject o=el.getAsJsonObject();
+            String id=str(o,"id"),title=str(o,"trackName"),artist=str(o,"artistName");
+            if(id.isBlank()) continue;
+            long seconds = Math.round(duration(o));
+            boolean match=TrackMatch.level(title,artist,t)==Level.FULL;
+            for(boolean synced:new boolean[]{true,false}) {
+                String raw=str(o,synced?"syncedLyrics":"plainLyrics");
+                if(raw.isBlank() || LrcParser.isPaywall(raw)) continue;
+                List<LyricLine> lines=synced?LrcParser.parse(raw):LrcParser.plain(raw);
+                if(!lines.isEmpty()) all.putIfAbsent(id+":"+synced,new Version(id,title,artist,str(o,"albumName"),
+                        seconds,synced,match,lines));
+            }
+        }
+    }
+
+    public static void choose(Track t,Version version) throws IOException {
+        LyricsCache.select(t,version==null?List.of():version.lines());
+    }
+
+    private static double duration(JsonObject o) {
+        try {
+            double seconds = Double.parseDouble(str(o, "duration"));
+            return Double.isFinite(seconds) && seconds > 0 ? seconds : 0;
+        } catch (NumberFormatException ignored) { return 0; }
+    }
+
     private static String str(JsonObject o, String k) {
-        return o.has(k) && !o.get(k).isJsonNull() ? o.get(k).getAsString() : "";
+        return o.has(k) && o.get(k).isJsonPrimitive() ? o.get(k).getAsString() : "";
     }
 
     private static boolean hasText(JsonObject o, String k) { return !str(o, k).isBlank(); }

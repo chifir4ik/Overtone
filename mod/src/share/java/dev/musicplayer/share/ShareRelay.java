@@ -37,7 +37,7 @@ public final class ShareRelay {
     private static final class Member {
         boolean visible;
         int rgb;
-        long lastInvite;
+        long lastInvite, lastRoster;
         long stateWindow;
         int statesInWindow;
         byte[] lastState;
@@ -96,7 +96,11 @@ public final class ShareRelay {
         m.rgb = rgb;
         members.put(me, m);
 
-        if (old == null) {
+        // A retry may mean the first roster was lost during authentication. Resend only
+        // to this peer, without disturbing their listeners or broadcasting duplicate badges.
+        long now = System.nanoTime();
+        if (old == null || now - m.lastRoster >= 500_000_000L) {
+            m.lastRoster = now;
             List<ShareProto.Badge> roster = new ArrayList<>();
             for (Map.Entry<UUID, Member> e : members.entrySet())
                 if (e.getValue().visible) roster.add(new ShareProto.Badge(e.getKey(), e.getValue().rgb));

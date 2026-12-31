@@ -550,7 +550,9 @@ public final class SpotifyProvider implements MusicProvider {
          albumName.isEmpty() ? null : albumName,
          duration,
          cover.isEmpty() ? null : cover,
-         Platform.SPOTIFY.id
+         Platform.SPOTIFY.id,
+         null,
+         String.join("\n", artists)
       );
    }
 

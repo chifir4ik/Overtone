@@ -6,6 +6,11 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import dev.musicplayer.audio.Mp3Player;
+import dev.musicplayer.audio.AudioEngine;
+import dev.musicplayer.audio.FlacPlayer;
+import dev.musicplayer.audio.FlacDecoder;
+import dev.musicplayer.config.PlayerConfig;
+import dev.musicplayer.config.PlayerConfig.YmQuality;
 import dev.musicplayer.config.TokenStore;
 import dev.musicplayer.lyrics.LrcParser;
 import dev.musicplayer.model.LyricLine;
@@ -22,7 +27,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
+import dev.musicplayer.jlayer.Bitstream;
 import java.util.Base64;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -48,7 +53,7 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
             "https://oauth.yandex.ru/authorize?response_type=token&client_id=" + YandexMusicProvider.CLIENT_ID;
     private static final int MAX_TRACK_BYTES = 120 * 1024 * 1024;
     private static final String API = "https://api.music.yandex.net";
-    private static final String SIGN_SALT = "XGRlBW9FXlekgbPrRHuSiA";
+    private static final String FILE_KEY = "kzqU4XhfCaY6B6JTHODeq5";
     private static final String LYRICS_SIGN_KEY = "p93jhgh689SBReK6ghtw62";
 
     private static final HttpClient HTTP = HttpClient.newBuilder()
@@ -62,9 +67,38 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
     private volatile String accountName = "";
     private final Set<String> likedIds = ConcurrentHashMap.newKeySet();
     private volatile boolean verified;
+    private long authRequest, verificationDue;
+    private int retrySeconds;
+    private boolean verifying;
+
+    boolean hasToken() { return token != null && !token.isBlank(); }
+
+    synchronized void retryVerification(boolean force) {
+        if (!hasToken() || verified || verifying) return;
+        if (force || System.nanoTime() - verificationDue >= 0) verifyAsync();
+    }
+    private void retryLater() {
+        retrySeconds = retrySeconds == 0 ? 2 : Math.min(60, retrySeconds * 2);
+        verificationDue = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(retrySeconds);
+    }
     private volatile CompletableFuture<Void> loginFuture;
 
-    private final Mp3Player player = new Mp3Player();
+    public final YnisonDevice remote = new YnisonDevice(this);
+    String ynisonToken() { return isLoggedIn() ? token : null; }
+    boolean buffering() { return playLoading; }
+    CompletableFuture<List<Track>> remoteTracks(List<String> ids) { return async(() -> fetchTracks(ids)); }
+
+    private final Mp3Player mp3 = new Mp3Player();
+    private final FlacPlayer flac = new FlacPlayer();
+    private volatile AudioEngine player = mp3;
+    private static String option(Enum<?> value) {
+        return value.name().toLowerCase(java.util.Locale.ROOT).replace('_', '-');
+    }
+    private static String prefix(YmQuality q) { return q == YmQuality.HQ ? "fi1-" : option(q) + "-"; }
+    private static String prefix() { return prefix(PlayerConfig.get().ymQuality); }
+    private static boolean isFlac(byte[] b) {
+        return b.length >= 4 && b[0]=='f' && b[1]=='L' && b[2]=='a' && b[3]=='C';
+    }
     private final AtomicInteger generation = new AtomicInteger();
     private volatile Runnable finished;
 
@@ -89,13 +123,15 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
 
     private void readAccount(JsonObject result) {
         JsonObject acc = result.getAsJsonObject("account");
-        uid = acc.get("uid").getAsString();
+        String accountId = str(acc, "uid");
+        if (accountId.isBlank()) throw new IllegalStateException("Missing Yandex account ID");
         String n = str(acc, "displayName");
         if (n.isEmpty()) n = str(acc, "fullName");
         if (n.isEmpty()) n = str(acc, "login");
-        accountName = n;
         JsonObject plus = result.has("plus") && result.get("plus").isJsonObject() ? result.getAsJsonObject("plus") : null;
-        if (plus != null && plus.has("hasPlus")) onPlus(plus.get("hasPlus").getAsBoolean());
+        if (plus != null && plus.has("hasPlus") && plus.get("hasPlus").isJsonPrimitive()) onPlus(plus.get("hasPlus").getAsBoolean());
+        uid = accountId;
+        accountName = n;
     }
 
     /** Треки, которые Яндекс отдал 30-секундным превью (нет Плюса): такие не кэшируем. */
@@ -114,6 +150,7 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
                 return;
             }
             previews.clear();
+            fallbackIds.clear();
             // старые версии мода кэшировали превью без отметки — после обновления чистим один раз
             if (java.nio.file.Files.exists(noPlus) || !java.nio.file.Files.exists(ok)) {
                 dev.musicplayer.MusicPlayerMod.LOGGER.info("Yandex Plus is active: dropping audio cache that may hold 30-second previews");
@@ -127,13 +164,17 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
     }
 
     private void refreshLikes() {
+        String owner = uid;
         async(() -> {
-            JsonObject r = getResult(API + "/users/" + uid + "/likes/tracks");
+            JsonObject r = getResult(API + "/users/" + owner + "/likes/tracks");
             Set<String> ids = new java.util.HashSet<>();
             for (JsonElement e : r.getAsJsonObject("library").getAsJsonArray("tracks"))
                 ids.add(e.getAsJsonObject().get("id").getAsString());
-            likedIds.clear();
-            likedIds.addAll(ids);
+            synchronized (this) {
+                if (!java.util.Objects.equals(uid, owner)) return null;
+                likedIds.clear();
+                likedIds.addAll(ids);
+            }
             return null;
         }).exceptionally(e -> null);
     }
@@ -157,27 +198,58 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
         return loginFuture;
     }
 
-    public CompletableFuture<Void> submitToken(String input) {
-        String t = extractToken(input);
-        if (t.isEmpty()) return CompletableFuture.failedFuture(new IOException(T.get("err.empty_token")));
-        String old = token;
-        token = t;
+    public synchronized CompletableFuture<Void> submitToken(String input) {
+        String candidate = extractToken(input);
+        if (candidate.isEmpty()) return CompletableFuture.failedFuture(new IOException(T.get("err.empty_token")));
+        return verify(candidate, true);
+    }
+
+    private synchronized void verifyAsync() {
+        if (hasToken() && !verifying) verify(token, false);
+    }
+
+    private CompletableFuture<Void> verify(String candidate, boolean explicit) {
+        long request = ++authRequest;
+        verifying = true;
         return async(() -> {
             try {
-                readAccount(getResult(API + "/account/status"));
+                // Check the candidate in isolation. Never expose an unverified token to the device socket.
+                var req = base(API + "/account/status", candidate).GET().build();
+                var account = send(req).getAsJsonObject("result");
+                synchronized (this) {
+                    if (request != authRequest) throw new java.util.concurrent.CancellationException();
+                    readAccount(account);
+                    if (!candidate.equals(token)) likedIds.clear();
+                    token = candidate;
+                    verified = true;
+                    verifying = false;
+                    retrySeconds = 0;
+                    if (explicit) TokenStore.set("yandexToken", candidate);
+                    TokenStore.putAccount(uid, accountName, candidate);
+                    refreshLikes();
+                }
             } catch (Exception e) {
-                token = old;
-                String m = String.valueOf(e.getMessage());
-                // Яндекс отверг токен — в списке аккаунтов он больше не нужен
-                if (m.contains("HTTP 401") || m.contains("HTTP 403")) TokenStore.removeAccountByToken(t);
-                throw e;
+                synchronized (this) {
+                    if (request != authRequest) throw e;
+                    verifying = false;
+                    if (e instanceof RejectedToken) {
+                        TokenStore.removeAccountByToken(candidate);
+                        if (candidate.equals(token)) {
+                            token = null;
+                            verified = false;
+                            uid = null;
+                            accountName = "";
+                            likedIds.clear();
+                            TokenStore.set("yandexToken", null);
+                        }
+                    } else if (hasToken() && !verified) retryLater();
+                }
+                if (explicit) throw e;
+                dev.musicplayer.MusicPlayerMod.LOGGER.warn("Yandex account check: {}", e.getClass().getSimpleName());
+                return null;
             }
-            verified = true;
-            refreshLikes();
-            TokenStore.set("yandexToken", token);
-            TokenStore.putAccount(uid, accountName, token);
             CompletableFuture<Void> f = loginFuture;
-            if (f != null) f.complete(null);
+            if (explicit && f != null) f.complete(null);
             return null;
         });
     }
@@ -246,27 +318,6 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
         }
     }
 
-    private void verifyAsync() {
-        async(() -> {
-            readAccount(getResult(API + "/account/status"));
-            verified = true;
-            refreshLikes();
-            // заодно переносим токен из старых версий в список аккаунтов
-            TokenStore.putAccount(uid, accountName, token);
-            return null;
-        }).exceptionally(e -> {
-            dev.musicplayer.MusicPlayerMod.LOGGER.warn("Yandex token check failed", e);
-            // токен стираем только если Яндекс его реально отверг; сбой сети не должен разлогинивать
-            String m = String.valueOf(e.getMessage());
-            if (m.contains("HTTP 401") || m.contains("HTTP 403")) {
-                TokenStore.removeAccountByToken(token);
-                token = null;
-                TokenStore.set("yandexToken", null);
-            }
-            return null;
-        });
-    }
-
     private static String extractToken(String s) {
         if (s == null) return "";
         s = s.trim();
@@ -280,7 +331,10 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
     }
 
     /** Токен остаётся в списке сохранённых аккаунтов — его можно выбрать на экране входа. */
-    @Override public void logout() {
+    @Override public synchronized void logout() {
+        ++authRequest;
+        verifying = false;
+        retrySeconds = 0;
         generation.incrementAndGet();
         desired = Set.of(); currentId = null; prefetchList = List.of(); playLoading = false;
         player.stop();
@@ -515,7 +569,7 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
         List<Track> out = new ArrayList<>();
         for (String id : ids) {
             int colon = id.indexOf(':');
-            Track t = byId.remove(colon < 0 ? id : id.substring(0, colon));
+            Track t = byId.get(colon < 0 ? id : id.substring(0, colon));
             if (t != null) out.add(t);
         }
         return out;
@@ -575,14 +629,107 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
         return Base64.getEncoder().encodeToString(mac.doFinal(data.getBytes(StandardCharsets.UTF_8)));
     }
 
+    public record Room(String id, String label, String seed) {}
+    private static JsonArray array(JsonObject o, String key) {
+        return o != null && o.has(key) && o.get(key).isJsonArray() ? o.getAsJsonArray(key) : new JsonArray();
+    }
+    private static Room room(JsonObject o) throws IOException {
+        String id = str(o,"id");
+        if (!id.matches("[A-Za-z0-9_-]{1,128}")) throw new IOException("Invalid room id");
+        JsonArray seeds = array(o.getAsJsonObject("wave"),"seeds");
+        String label = str(o,"name");
+        return new Room(id, label.isBlank() ? id : label, seeds.size() == 0 ? "" : seeds.toString());
+    }
+    public CompletableFuture<List<Room>> rooms() {
+        return async(() -> {
+            List<Room> rooms = new ArrayList<>();
+            for (JsonElement el : getResultArray(API + "/wave/rooms")) rooms.add(room(el.getAsJsonObject()));
+            return rooms;
+        });
+    }
+    public CompletableFuture<Room> roomAction(String action, String id) {
+        return async(() -> {
+            String url = API + "/wave/rooms";
+            if (!action.equals("create")) {
+                if (!id.matches("[A-Za-z0-9_-]{1,128}")) throw new IOException("Invalid room id");
+                url += "/" + id;
+            }
+            if (action.equals("refresh")) return room(getResult(url));
+            if (action.equals("enter") || action.equals("exit")) url += "/" + action;
+            HttpRequest req = base(url).method(action.equals("create") ? "POST" : "PUT",
+                    HttpRequest.BodyPublishers.noBody()).build();
+            if (action.equals("exit")) {
+                int status = HTTP.send(req,HttpResponse.BodyHandlers.discarding()).statusCode();
+                if (status / 100 != 2) throw new IOException("HTTP " + status);
+                return null;
+            }
+            return room(send(req).getAsJsonObject("result"));
+        });
+    }
+
+    public CompletableFuture<List<Track>> cloudHistory() {
+        return async(() -> {
+            JsonObject history = getResult(API + "/music-history?fullModelsCount=50");
+            List<String> ids = new ArrayList<>();
+            for (JsonElement tab : array(history,"historyTabs"))
+                for (JsonElement group : array(tab.getAsJsonObject(),"items"))
+                    for (JsonElement entry : array(group.getAsJsonObject(),"tracks")) {
+                        JsonObject data = entry.getAsJsonObject().getAsJsonObject("data");
+                        if (data == null) continue;
+                        JsonObject item = data.getAsJsonObject("itemId");
+                        String id = item == null ? "" : str(item,"trackId");
+                        if (id.isEmpty() && data.has("fullModel") && data.get("fullModel").isJsonObject())
+                            id = str(data.getAsJsonObject("fullModel"),"id");
+                        if (id.matches("[0-9]+")) ids.add(id);
+                        if (ids.size() == 200) return fetchTracks(ids);
+                    }
+            return ids.isEmpty() ? List.of() : fetchTracks(ids);
+        });
+    }
+
+    public CompletableFuture<String> artistSeed(Track t) {
+        return async(() -> {
+            JsonArray tracks = getResultArray(API + "/tracks/" + enc(t.id()));
+            if (tracks.size() > 0) for (JsonElement a : array(tracks.get(0).getAsJsonObject(),"artists")) {
+                String id = str(a.getAsJsonObject(),"id");
+                if (id.matches("[0-9]+")) return "artist:" + id;
+            }
+            throw new IOException(T.get("status.nothing_found"));
+        });
+    }
+
     public record WaveBatch(String sessionId, String batchId, List<Track> tracks) {}
 
     public static final String WAVE_SEED = "user:onyourwave";
     /** id трека → «id:albumId»: волне нужен именно такой формат в параметре queue. */
     private static final java.util.Map<String, String> FULL_ID = new ConcurrentHashMap<>();
 
-    public CompletableFuture<WaveBatch> waveStart(String seed) {
-        return async(() -> newWaveSession(seed, List.of()));
+    public CompletableFuture<WaveBatch> waveStart(String seed, String mood) {
+        PlayerConfig cfg = PlayerConfig.get();
+        boolean tune = cfg.ymTune && WAVE_SEED.equals(seed);
+        JsonObject settings = new JsonObject();
+        settings.addProperty("type", "rotor");
+        settings.addProperty("moodEnergy", option(cfg.ymMood));
+        settings.addProperty("diversity", option(cfg.ymMix));
+        settings.addProperty("language", option(cfg.ymLanguage));
+        return async(() -> {
+            if (tune) {
+                JsonObject reply = postJson(API + "/rotor/station/" + WAVE_SEED + "/settings3", settings);
+                if (!"ok".equalsIgnoreCase(str(reply, "result"))) throw new IOException("Yandex: settings3");
+            }
+            if (WAVE_SEED.equals(seed) && !mood.isEmpty()) {
+                JsonArray adaptive = new JsonArray();
+                adaptive.add(seed);
+                adaptive.add("settingMoodEnergy:" + mood);
+                try {
+                    WaveBatch batch = newWaveSession(adaptive.toString(),List.of());
+                    if (!batch.tracks().isEmpty()) return batch;
+                } catch (IOException ignored) {
+                    dev.musicplayer.MusicPlayerMod.LOGGER.warn("Adaptive wave unavailable, using My Wave");
+                }
+            }
+            return newWaveSession(seed, List.of());
+        });
     }
 
     /** Станции волны: жанры, настроения, занятия, эпохи. Seed станции — «тип:тег». */
@@ -627,7 +774,8 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
     private WaveBatch openSession(String seed, JsonArray queue) throws Exception {
         JsonObject body = new JsonObject();
         JsonArray seeds = new JsonArray();
-        seeds.add(seed);
+        if (seed.startsWith("[")) seeds = JsonParser.parseString(seed).getAsJsonArray();
+        else seeds.add(seed);
         body.add("seeds", seeds);
         body.addProperty("includeTracksInResponse", true);
         if (queue != null) body.add("queue", queue);
@@ -641,6 +789,7 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
     public CompletableFuture<WaveBatch> waveMore(String sessionId, String seed, List<String> played) {
         return async(() -> {
             try {
+                if ("new".equals(sessionId)) return newWaveSession(seed,played);
                 JsonObject body = new JsonObject();
                 body.add("queue", queueOf(played));
                 JsonObject r = postJson(API + "/rotor/session/" + sessionId + "/tracks", body).getAsJsonObject("result");
@@ -672,7 +821,7 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
 
     /** Сообщает волне, что случилось с треком: radioStarted / trackStarted / trackFinished / skip. Ошибки молча игнорируются. */
     public void waveFeedback(String sessionId, String batchId, String type, String trackId, double playedSeconds) {
-        if (sessionId == null || token == null) return;
+        if (sessionId == null || "new".equals(sessionId) || token == null) return;
         async(() -> {
             JsonObject ev = new JsonObject();
             ev.addProperty("type", type);
@@ -720,9 +869,16 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
         long dur = t.has("durationMs") ? t.get("durationMs").getAsLong() : 0;
         String cover = t.has("coverUri") && !t.get("coverUri").isJsonNull()
                 ? "https://" + t.get("coverUri").getAsString().replace("%%", "400x400") : null;
-        return new Track(t.get("id").getAsString(), title, String.join(", ", artists), album, dur, cover, "yandex");
+        return new Track(t.get("id").getAsString(), title, String.join(", ", artists), album, dur, cover, "yandex",
+                album==null ? null : str(t.getAsJsonArray("albums").get(0).getAsJsonObject(),"genre"),
+                String.join("\n",artists));
     }
 
+    private final Set<String> fallbackIds = ConcurrentHashMap.newKeySet();
+    private String cacheKey(String id) {
+        YmQuality q = PlayerConfig.get().ymQuality;
+        return (q == YmQuality.LOSSLESS && fallbackIds.contains(id) ? "fi1-" : prefix(q)) + id;
+    }
     private final AudioCache cache = new AudioCache();
     private final ConcurrentHashMap<String, CompletableFuture<byte[]>> inflight = new ConcurrentHashMap<>();
     /** Недокачанные куски: если загрузку пришлось прервать (пропустили трек), её можно продолжить с того же места. */
@@ -739,7 +895,7 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
     private static final java.util.concurrent.ScheduledExecutorService WATCHDOG =
             Executors.newSingleThreadScheduledExecutor(r -> { Thread t = new Thread(r, "musicplayer-net-wd"); t.setDaemon(true); return t; });
 
-    @Override public CompletableFuture<Void> play(Track t) {
+    @Override public synchronized CompletableFuture<Void> play(Track t) {
         int my = generation.incrementAndGet();
         player.stop();
         currentId = t.id();
@@ -749,10 +905,11 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
         playLoading = true;
         return async(() -> {
             try {
-                byte[] data = audio(t.id()).join();
-                dev.musicplayer.MusicPlayerMod.LOGGER.info("Track {}: {} bytes ready", t.id(), data.length);
+                byte[] data = audio(t).join();
+                dev.musicplayer.MusicPlayerMod.LOGGER.info("Track {}: {} bytes ready ({})", t.id(), data.length, isFlac(data) ? "FLAC" : "MP3");
                 synchronized (this) {
                     if (generation.get() != my) return null;
+                    player = isFlac(data) ? flac : mp3;
                     player.play(data, 0, () -> {
                         Runnable r = finished;
                         if (generation.get() == my && r != null) r.run();
@@ -760,27 +917,38 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
                 }
                 return null;
             } finally {
-                if (generation.get() == my) { playLoading = false; wakePrefetch(); }
+                synchronized (this) {
+                    if (generation.get() == my) { playLoading = false; wakePrefetch(); }
+                }
             }
         });
     }
 
-    private CompletableFuture<byte[]> audio(String id) {
-        byte[] hit = cache.get(id);
+    private CompletableFuture<byte[]> audio(Track track) {
+        String id = track.id();
+        YmQuality quality = PlayerConfig.get().ymQuality;
+        String key = prefix(quality) + id;
+        byte[] hit = cache.get(cacheKey(id));
         if (hit != null) return CompletableFuture.completedFuture(hit);
         CompletableFuture<byte[]> f = new CompletableFuture<>();
-        CompletableFuture<byte[]> existing = inflight.putIfAbsent(id, f);
+        CompletableFuture<byte[]> existing = inflight.putIfAbsent(key, f);
         if (existing != null) return existing;
         EXEC.execute(() -> {
             try {
-                byte[] data = downloadResumable(id, () -> cancelled(id));
-                if (!previews.contains(id)) cache.put(id, data);
+                byte[] data = downloadResumable(id, quality, () -> cancelled(id));
+                checkLength(track, data);
+                if (!previews.contains(id)) {
+                    String target = quality == YmQuality.LOSSLESS && !isFlac(data) ? "fi1-" + id : key;
+                    cache.put(target, data);
+                    if (!target.equals(key)) fallbackIds.add(id);
+                    else if (quality == YmQuality.LOSSLESS) fallbackIds.remove(id);
+                }
                 failures.remove(id);
                 f.complete(data);
             } catch (Throwable e) {
                 f.completeExceptionally(e);
             } finally {
-                inflight.remove(id);
+                inflight.remove(key);
                 progress.remove(id);
             }
         });
@@ -789,15 +957,16 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
 
     /** Копия трека для другой площадки: играет не Яндекс, поэтому свои «играет» и «наперёд» не спрашиваем. */
     @Override public byte[] reserveAudio(Track t, java.util.function.BooleanSupplier cancelled) throws Exception {
-        byte[] hit = cache.get(t.id());
+        byte[] hit = cache.get("fi1-" + t.id());
         if (hit != null) return hit;
         try {
-            byte[] data = downloadResumable(t.id(), cancelled);
+            byte[] data = downloadResumable(t.id(), YmQuality.HQ, cancelled);
+            checkLength(t, data);
             if (previews.contains(t.id())) throw new IOException("30-second preview");   // без Плюса целиком не отдают
             return data;
         } finally {
             progress.remove(t.id());
-            partial.remove(t.id());
+            partial.remove("fi1-" + t.id());
         }
     }
 
@@ -807,18 +976,23 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
      * Скачивание, устойчивое к плохому интернету: потоково, с докачкой с места обрыва (Range), повтором при ошибках
      * и сторожем, который обрывает «зависшее» соединение, если 20 секунд не приходит ни байта.
      */
-    private byte[] downloadResumable(String id, java.util.function.BooleanSupplier cancelled) throws Exception {
+    private byte[] downloadResumable(String id, YmQuality quality, java.util.function.BooleanSupplier cancelled) throws Exception {
         java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
-        byte[] prev = partial.remove(id);
+        byte[] prev = partial.remove(prefix(quality) + id);
         if (prev != null) out.write(prev);
         long[] prog = {out.size(), -1};
         progress.put(id, prog);
         int stalls = 0;
         while (true) {
-            if (cancelled.getAsBoolean()) { partial.put(id, out.toByteArray()); throw new java.util.concurrent.CancellationException("cancelled"); }
+            if (cancelled.getAsBoolean()) { partial.put(prefix(quality) + id, out.toByteArray()); throw new java.util.concurrent.CancellationException("cancelled"); }
             int before = out.size();
             try {
-                String url = resolveStreamUrl(id);        // подпись короткоживущая — на каждую попытку берём новую
+                Media media = resolveStreamUrl(id, quality);
+                if (before > 0 && quality == YmQuality.LOSSLESS && (before < 4 || media.flac() != isFlac(out.toByteArray()))) {
+                    out.reset();
+                    before = 0;
+                }
+                String url = media.url();        // подпись короткоживущая — на каждую попытку берём новую
                 HttpRequest.Builder rb = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(30)).GET();
                 if (before > 0) rb.header("Range", "bytes=" + before + "-");
                 HttpResponse<java.io.InputStream> r = HTTP.send(rb.build(), HttpResponse.BodyHandlers.ofInputStream());
@@ -841,7 +1015,7 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
                         prog[0] = out.size();
                         last[0] = System.nanoTime();
                         if (out.size() > MAX_TRACK_BYTES) throw new IOException(T.get("err.track_too_big"));
-                        if (cancelled.getAsBoolean()) { partial.put(id, out.toByteArray()); throw new java.util.concurrent.CancellationException("cancelled"); }
+                        if (cancelled.getAsBoolean()) { partial.put(prefix(quality) + id, out.toByteArray()); throw new java.util.concurrent.CancellationException("cancelled"); }
                     }
                 } finally { wd.cancel(false); }
                 if (total < 0 || out.size() >= total) return out.toByteArray();
@@ -851,7 +1025,7 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
             } catch (IOException e) {
                 // с прогрессом — это не «застревание», считаем заново; без прогресса — не больше 6 попыток подряд
                 stalls = out.size() > before ? 0 : stalls + 1;
-                if (stalls > 6) { partial.put(id, out.toByteArray()); throw e; }
+                if (stalls > 6) { partial.put(prefix(quality) + id, out.toByteArray()); throw e; }
                 dev.musicplayer.MusicPlayerMod.LOGGER.warn("Download {} interrupted ({}), retry {}", id, e.getMessage(), stalls);
                 Thread.sleep(Math.min(5000, 600L * (stalls + 1)));
             }
@@ -864,7 +1038,7 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
         return (int) Math.min(100, p[0] * 100 / p[1]);
     }
 
-    @Override public boolean isCached(String id) { return id != null && cache.has(id); }
+    @Override public boolean isCached(String id) { return id != null && cache.has(cacheKey(id)); }
 
     private volatile long cacheMb;
     private volatile long cacheMbAt;
@@ -880,6 +1054,7 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
     }
 
     public void clearCache() {
+        fallbackIds.clear();
         cache.clear();
         cacheMb = 0;
     }
@@ -897,8 +1072,10 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
         currentId = current;
         Set<String> k = new java.util.HashSet<>(keep);
         k.addAll(d);
-        cache.setKeep(k, current);
-        partial.keySet().retainAll(k);
+        cache.setKeep(k.stream().map(this::cacheKey).collect(java.util.stream.Collectors.toSet()),
+                current == null ? null : cacheKey(current));
+        String activePrefix = prefix();
+        partial.keySet().removeIf(key -> !key.startsWith(activePrefix) || !k.contains(key.substring(activePrefix.length())));
         prefetchList = List.copyOf(upcoming);
         wakePrefetch();
         synchronized (this) {
@@ -923,7 +1100,7 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
                         prefetchLock.wait(1500);
                     }
                 }
-                audio(next.id()).join();
+                audio(next).join();
             } catch (InterruptedException e) {
                 return;
             } catch (Throwable e) {
@@ -940,36 +1117,75 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
     private Track pickPrefetch() {
         if (!dev.musicplayer.config.PlayerConfig.get().prefetch || token == null || !verified || playLoading) return null;
         for (Track t : prefetchList) {
-            if (t.id() == null || cache.has(t.id()) || inflight.containsKey(t.id())) continue;
+            if (t.id() == null || cache.has(cacheKey(t.id())) || inflight.containsKey(prefix() + t.id())) continue;
             if (failures.getOrDefault(t.id(), 0) >= 3) continue;
             return t;
         }
         return null;
     }
 
-    private String resolveStreamUrl(String trackId) throws Exception {
-        JsonArray variants = getResultArray(API + "/tracks/" + trackId + "/download-info");
-        JsonObject best = null;
-        for (JsonElement e : variants) {
-            JsonObject o = e.getAsJsonObject();
-            if (!"mp3".equals(str(o, "codec"))) continue;
-            // полная версия всегда лучше превью, даже с меньшим битрейтом
-            boolean pv = isPreview(o), bestPv = best != null && isPreview(best);
-            if (best == null || (bestPv && !pv)
-                    || (pv == bestPv && o.get("bitrateInKbps").getAsInt() > best.get("bitrateInKbps").getAsInt())) best = o;
+    // Stop scanning once we know this isn't a short placeholder.
+    private static void checkLength(Track track, byte[] data) throws Exception {
+        double minMs = Math.min(45000, track.durationMs() * 0.75);
+        if (isFlac(data)) {
+            long length = new FlacDecoder(data).durationMs();
+            if (length > 0 && length < minMs) throw new IOException("Yandex: short FLAC");
+            return;
         }
-        if (best == null) throw new IOException(T.get("err.no_mp3"));
-        if (isPreview(best)) previews.add(trackId); else previews.remove(trackId);
+        if (minMs <= 0) return;
+        Bitstream bs = new Bitstream(new java.io.ByteArrayInputStream(data));
+        try {
+            double ms = 0;
+            while (ms < minMs) {
+                var h = bs.readFrame();
+                if (h == null) throw new IOException("Yandex: short audio (" + (long) ms + " ms of " + track.durationMs() + " ms)");
+                ms += h.msPerFrame();
+                bs.closeFrame();
+            }
+        } finally {
+            bs.close();
+        }
+    }
 
-        JsonObject x = send(base(best.get("downloadInfoUrl").getAsString() + "&format=json").GET().build());
-        String host = x.get("host").getAsString(), path = x.get("path").getAsString();
-        String ts = x.get("ts").getAsString(), s = x.get("s").getAsString();
-        String sign = md5(SIGN_SALT + path.substring(1) + s);
-        return "https://" + host + "/get-mp3/" + sign + "/" + ts + path;
+    private record Media(String url, boolean flac) {}
+    private Media resolveStreamUrl(String trackId, YmQuality quality) throws Exception {
+        if (quality == YmQuality.LOSSLESS) {
+            try { return fileUrl(trackId, "lossless", "flac"); }
+            catch (IOException unavailable) { return fileUrl(trackId, "hq", "mp3"); }
+        }
+        return fileUrl(trackId, option(quality), "mp3");
+    }
+
+    private Media fileUrl(String trackId, String quality, String codec) throws Exception {
+        long ts = System.currentTimeMillis() / 1000;
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(FILE_KEY.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        String message = ts + trackId + quality + codec + "raw";
+        String sign = Base64.getEncoder().withoutPadding().encodeToString(mac.doFinal(message.getBytes(StandardCharsets.UTF_8)));
+        String request = API + "/get-file-info?ts=" + ts + "&trackId=" + enc(trackId)
+                + "&quality=" + quality + "&codecs=" + codec + "&transports=raw&sign=" + enc(sign);
+        JsonObject response = send(base(request).setHeader("X-Yandex-Music-Client",
+                "YandexMusicDesktopAppWindows/5.95.0").GET().build());
+        JsonObject result = response.getAsJsonObject("result");
+        JsonObject info = result == null ? null : result.getAsJsonObject("downloadInfo");
+        if (info == null || !codec.equalsIgnoreCase(str(info, "codec")) || !"raw".equals(str(info, "transport")))
+            throw new IOException("Yandex get-file-info: no raw " + codec);
+        if (isPreview(info)) previews.add(trackId); else previews.remove(trackId);
+        String url = str(info, "url");
+        if (url.isBlank() && info.has("urls") && info.get("urls").isJsonArray()) {
+            JsonArray urls = info.getAsJsonArray("urls");
+            if (urls.size() > 0) url = urls.get(0).getAsString();
+        }
+        if (!url.startsWith("https://")) throw new IOException("Yandex get-file-info: no HTTPS URL");
+        return new Media(url, codec.equals("flac"));
     }
 
     private static boolean isPreview(JsonObject o) {
         return o.has("preview") && o.get("preview").isJsonPrimitive() && o.get("preview").getAsBoolean();
+    }
+
+    @Override public synchronized AudioEngine.Tail detachForFade() {
+        return player.detach();
     }
 
     @Override public synchronized void stop() {
@@ -983,11 +1199,11 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
     @Override public void seek(long ms) { player.seek(ms); }
     @Override public long positionMs() { return player.positionMs(); }
     @Override public boolean isPlaying() { return player.isPlaying(); }
-    @Override public void setVolume(float v) { player.setVolume(v); }
+    @Override public void setVolume(float v) { mp3.setVolume(v); flac.setVolume(v); }
     @Override public void onFinished(Runnable r) { this.finished = r; }
 
     @Override public void onAudioError(java.util.function.Consumer<String> c) {
-        player.onError(e -> {
+        for (AudioEngine engine : List.of(mp3, flac)) engine.onError(e -> {
             Throwable t = e;
             while (t.getCause() != null) t = t.getCause();
             String m = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
@@ -995,16 +1211,21 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
         });
     }
 
-    private HttpRequest.Builder base(String url) {
+    private HttpRequest.Builder base(String url) { return base(url, token); }
+    private HttpRequest.Builder base(String url, String credential) {
         return HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(15))
-                .header("Authorization", "OAuth " + token)
+                .header("Authorization", "OAuth " + credential)
                 .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023231")
                 .header("User-Agent", "Yandex-Music-API");
     }
 
+    private static final class RejectedToken extends IOException {
+        RejectedToken(int status) { super(T.get("err.token_invalid", status)); }
+    }
+
     private JsonObject send(HttpRequest req) throws IOException, InterruptedException {
         HttpResponse<String> r = HTTP.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        if (r.statusCode() == 401 || r.statusCode() == 403) throw new IOException(T.get("err.token_invalid", r.statusCode()));
+        if (r.statusCode() == 401 || r.statusCode() == 403) throw new RejectedToken(r.statusCode());
         if (r.statusCode() / 100 != 2) {
             String b = r.body() == null ? "" : r.body().replaceAll("\\s+", " ");
             throw new IOException(T.get("err.yandex_http", r.statusCode()) + (b.isEmpty() ? "" : " " + b.substring(0, Math.min(160, b.length()))));
@@ -1023,11 +1244,4 @@ public final class YandexMusicProvider implements MusicProvider, ReserveSource {
 
     private static String str(JsonObject o, String k) { return o.has(k) && !o.get(k).isJsonNull() ? o.get(k).getAsString() : ""; }
     private static String enc(String s) { return URLEncoder.encode(s, StandardCharsets.UTF_8); }
-
-    private static String md5(String s) throws Exception {
-        byte[] d = MessageDigest.getInstance("MD5").digest(s.getBytes(StandardCharsets.UTF_8));
-        StringBuilder sb = new StringBuilder();
-        for (byte b : d) sb.append(String.format("%02x", b));
-        return sb.toString();
-    }
 }

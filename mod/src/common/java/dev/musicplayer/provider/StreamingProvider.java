@@ -115,7 +115,7 @@ abstract class StreamingProvider implements MusicProvider {
 
     @Override public String likedLabel() { return T.get("liked.favorites"); }
 
-    @Override public CompletableFuture<Void> play(Track t) {
+    @Override public synchronized CompletableFuture<Void> play(Track t) {
         int my = generation.incrementAndGet();
         engine.stop();
         currentId = t.id();
@@ -134,7 +134,9 @@ abstract class StreamingProvider implements MusicProvider {
                 }
                 return null;
             } finally {
-                if (generation.get() == my) { playLoading = false; wakePrefetch(); }
+                synchronized (this) {
+                    if (generation.get() == my) { playLoading = false; wakePrefetch(); }
+                }
             }
         });
     }
@@ -235,6 +237,10 @@ abstract class StreamingProvider implements MusicProvider {
             return t;
         }
         return null;
+    }
+
+    @Override public synchronized AudioEngine.Tail detachForFade() {
+        return engine.detach();
     }
 
     @Override public synchronized void stop() {

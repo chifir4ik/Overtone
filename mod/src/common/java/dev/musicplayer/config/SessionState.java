@@ -23,17 +23,21 @@ public final class SessionState {
 
     /** Трек в виде простого объекта (Gson надёжнее работает с обычными классами, чем с record). */
     public static final class TrackData {
-        public String id, title, artist, album, coverUrl, provider;
+        public String id, title, artist, album, coverUrl, provider, genre, credits;
         public long durationMs;
 
         public static TrackData of(Track t) {
             TrackData d = new TrackData();
             d.id = t.id(); d.title = t.title(); d.artist = t.artist(); d.album = t.album();
+            d.genre = t.genre(); d.credits = t.credits();
             d.coverUrl = t.coverUrl(); d.provider = t.provider(); d.durationMs = t.durationMs();
             return d;
         }
 
-        public Track toTrack() { return new Track(id, title, artist, album, durationMs, coverUrl, provider == null ? "yandex" : provider); }
+        public Track toTrack() {
+            return new Track(id, title == null ? "" : title, artist == null ? "" : artist, album,
+                    Math.max(0, durationMs), coverUrl, provider == null ? "yandex" : provider, genre, credits);
+        }
     }
 
     public float volume = 0.8f;
@@ -99,8 +103,8 @@ public final class SessionState {
         if (s.results == null) s.results = new ArrayList<>();
         if (s.userQueue == null) s.userQueue = new ArrayList<>();
         if (s.repeat == null) s.repeat = "OFF";
-        s.volume = Math.max(0f, Math.min(1f, s.volume));
-        s.preMuteVolume = Math.max(0.05f, Math.min(1f, s.preMuteVolume));
+        s.volume = Float.isFinite(s.volume) ? Math.clamp(s.volume, 0f, 1f) : 0.8f;
+        s.preMuteVolume = Float.isFinite(s.preMuteVolume) ? Math.clamp(s.preMuteVolume, 0.05f, 1f) : 0.5f;
         return s;
     }
 
@@ -116,8 +120,10 @@ public final class SessionState {
         lastWrite = System.currentTimeMillis();
         try {
             Path p = path();
-            Files.createDirectories(p.getParent());
-            Files.writeString(p, GSON.toJson(get()), StandardCharsets.UTF_8);
-        } catch (Exception ignored) {}
+            ConfigFile.write(p, GSON.toJson(get()));
+        } catch (Exception e) {
+            dirty = true;
+            dev.musicplayer.MusicPlayerMod.LOGGER.warn("Could not save SessionState", e);
+        }
     }
 }

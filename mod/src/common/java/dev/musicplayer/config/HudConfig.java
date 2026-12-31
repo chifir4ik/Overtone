@@ -3,6 +3,7 @@ package dev.musicplayer.config;
 import dev.musicplayer.Env;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.annotations.SerializedName;
 import dev.musicplayer.util.T;
 
 import java.nio.charset.StandardCharsets;
@@ -13,6 +14,10 @@ import java.nio.file.Path;
 public final class HudConfig {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static HudConfig instance;
+
+    public enum Tab { WIDGET, LYRICS, WORLD, VOLUME, SOUND, VISUALIZER, CINEMA, PLAYER, KEYS, GENERAL, TIPS, INFO }
+    /** Null on first visit, so each entry point keeps its original starting tab. */
+    public Tab settingsTab;
 
     public enum Layout { CARD, CLASSIC, BAR, COMPACT, HOTBAR, VANILLA, VINYL, CASSETTE, ISLAND, NEON }
 
@@ -32,13 +37,19 @@ public final class HudConfig {
         }
     }
 
+    public enum WorldScene {
+        MOON, EMBER, FROST, INK, FILM,
+        @SerializedName(value="DEPTH", alternate={"PULSE"}) DEPTH,
+        MANUAL
+    }
+    public enum WorldSide { ALTERNATE, RIGHT, LEFT, CENTER }
     public enum WorldMode { FOLLOW, FIXED }
 
     /** SCREEN — текст всегда перед взглядом; WORLD — следует за игроком, но не поворачивается вместе с головой. */
     public enum FollowStyle { SCREEN, WORLD }
 
     /** LINE — слова строки собираются в ряд; SCATTER — каждое слово появляется отдельно, в случайном месте рядом. */
-    public enum WorldLayout { LINE, SCATTER }
+    public enum WorldLayout { LINE, SCATTER, ARCH, RIBBON, PANORAMA, SLOPE, VALLEY }
 
     public enum VolumeStyle { BAR, COMPACT, VERTICAL }
 
@@ -49,10 +60,11 @@ public final class HudConfig {
     public enum VizStyle { BARS, BLOCKS, MIRROR, WAVE }
 
     /** Анимация появления слов песни в мире. */
-    public enum WorldAnim { FLY, RISE, DROP, POP, WAVE, TYPE, SPIN, GLITCH }
+    public enum WorldAnim { FLY, RISE, DROP, POP, WAVE, TYPE, SPIN, GLITCH, WEAVE, COMET, FOLD, LEAF, SPRING, LENS }
+    public enum WorldFinish { PLAIN, INK, SILK, NEON }
     public enum WorldColor { CLASSIC, ACCENT, GRADIENT, RAINBOW, WHITE }
     /** Как буквы уходят: падают на блоки, рассыпаются, улетают, сдуваются ветром и т. д. */
-    public enum WorldExit { FADE, FALL, SHATTER, FLOAT, WIND, SHRINK, SINK }
+    public enum WorldExit { FADE, FALL, SHATTER, FLOAT, WIND, SHRINK, SINK, MIST, ORBIT, ZIP, LEAVES }
     public enum LyricsEnter { SLIDE, RISE, POP, TYPE }
     public enum CineShot { MIX, ORBIT, LOW, HIGH, DOLLY, CRANE, TRACK }
     public enum CineCuts { SMOOTH, BEAT }
@@ -78,7 +90,7 @@ public final class HudConfig {
 
     /** Название значения перечисления на языке игры: ключ вида overtone.opt.anchor.top_left. */
     public static String label(Enum<?> e) {
-        return T.get("opt." + e.getDeclaringClass().getSimpleName().toLowerCase() + "." + e.name().toLowerCase());
+        return T.get("opt." + e.getDeclaringClass().getSimpleName().toLowerCase(java.util.Locale.ROOT) + "." + e.name().toLowerCase(java.util.Locale.ROOT));
     }
 
     public static <E extends Enum<E>> E prev(E e) {
@@ -129,6 +141,9 @@ public final class HudConfig {
     public boolean worldLyrics = false;
     /** Субтитры на экране остаются, даже когда слова летят в мире. */
     public boolean lyricsWithWorld = false;
+    public WorldScene worldScene = WorldScene.MOON;
+    public int sceneTempo=100, sceneLight=65, sceneRadius=100;
+    public WorldSide worldSide = WorldSide.CENTER;
     public WorldMode worldMode = WorldMode.FOLLOW;
     /** SCREEN — текст всегда перед взглядом; WORLD — следует за игроком, но не поворачивается вместе с головой. */
     public FollowStyle worldFollowStyle = FollowStyle.SCREEN;
@@ -154,6 +169,7 @@ public final class HudConfig {
     public int worldAnimSpeed = 100;
     /** Сила отскока букв при падении, %. */
     public int worldBounce = 100;
+    public WorldFinish worldFinish = WorldFinish.PLAIN;
     public WorldColor worldColor = WorldColor.CLASSIC;
     public Accent worldAccent = Accent.RASPBERRY;
     public Accent worldAccent2 = Accent.BLUE;
@@ -259,12 +275,18 @@ public final class HudConfig {
         if (lyricsAnchor == null) lyricsAnchor = d.lyricsAnchor;
         if (volumeStyle == null) volumeStyle = d.volumeStyle;
         if (volumeAnchor == null) volumeAnchor = d.volumeAnchor;
+        sceneTempo=Math.max(25,Math.min(300,sceneTempo));
+        sceneLight=Math.max(0,Math.min(100,sceneLight));
+        sceneRadius=Math.max(50,Math.min(250,sceneRadius));
+        if (worldScene == null) worldScene = d.worldScene;
+        if (worldSide == null) worldSide = d.worldSide;
         if (worldMode == null) worldMode = d.worldMode;
         if (worldFollowStyle == null) worldFollowStyle = d.worldFollowStyle;
         if (worldLayout == null) worldLayout = d.worldLayout;
         if (worldAnim == null) worldAnim = d.worldAnim;
         if (worldExit == null) worldExit = d.worldExit;
         if (worldUnit == null) worldUnit = d.worldUnit;
+        if (worldFinish == null) worldFinish = d.worldFinish;
         if (worldColor == null) worldColor = d.worldColor;
         if (worldAccent == null) worldAccent = d.worldAccent;
         if (worldAccent2 == null) worldAccent2 = d.worldAccent2;
@@ -323,11 +345,12 @@ public final class HudConfig {
         offsetY = Math.max(-600, Math.min(600, offsetY));
     }
 
-    public void save() {
+    public synchronized void save() {
         try {
             Path p = path();
-            Files.createDirectories(p.getParent());
-            Files.writeString(p, GSON.toJson(this), StandardCharsets.UTF_8);
-        } catch (Exception ignored) {}
+            ConfigFile.write(p, GSON.toJson(this));
+        } catch (Exception e) {
+            dev.musicplayer.MusicPlayerMod.LOGGER.warn("Could not save HudConfig", e);
+        }
     }
 }

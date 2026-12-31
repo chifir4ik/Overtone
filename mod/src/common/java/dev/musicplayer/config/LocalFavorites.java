@@ -34,6 +34,7 @@ public final class LocalFavorites {
                         new TypeToken<LinkedHashMap<String, List<SessionState.TrackData>>>() {}.getType());
             } catch (Exception ignored) {}
             if (data == null) data = new LinkedHashMap<>();
+            data.values().removeIf(java.util.Objects::isNull);
         }
         return data;
     }
@@ -63,8 +64,9 @@ public final class LocalFavorites {
     private static void save() {
         try {
             Path p = path();
-            Files.createDirectories(p.getParent());
-            Files.writeString(p, GSON.toJson(data), StandardCharsets.UTF_8);
-        } catch (Exception ignored) {}
+            ConfigFile.write(p, GSON.toJson(data));
+        } catch (Exception e) {
+            dev.musicplayer.MusicPlayerMod.LOGGER.warn("Could not save LocalFavorites", e);
+        }
     }
 }

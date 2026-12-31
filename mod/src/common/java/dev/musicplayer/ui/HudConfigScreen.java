@@ -9,6 +9,7 @@ import dev.musicplayer.compat.ModScreen;
 import dev.musicplayer.MusicPlayerMod;
 import dev.musicplayer.compat.Canvas;
 import dev.musicplayer.config.HudConfig;
+import dev.musicplayer.config.HudConfig.Tab;
 import dev.musicplayer.config.PlayerConfig;
 import dev.musicplayer.controller.PlayerController;
 import dev.musicplayer.hud.LyricsRenderer;
@@ -16,6 +17,9 @@ import dev.musicplayer.hud.VisualizerRenderer;
 import dev.musicplayer.hud.VolumeRenderer;
 import dev.musicplayer.hud.WidgetRenderer;
 import dev.musicplayer.hud.WorldLyricsRenderer;
+import dev.musicplayer.hud.SceneText;
+import dev.musicplayer.font.LyricFonts;
+import dev.musicplayer.model.LyricLine;
 import dev.musicplayer.input.Hotkeys;
 import dev.musicplayer.util.T;
 import net.minecraft.locale.Language;
@@ -48,15 +52,13 @@ public class HudConfigScreen extends ModScreen {
     /** Пока экран открыт, обычный HUD не рисуется — вместо него предпросмотр. */
     public static volatile boolean OPEN;
 
-    private enum Tab { WIDGET, LYRICS, WORLD, VOLUME, VISUALIZER, CINEMA, PLAYER, KEYS, GENERAL, TIPS, INFO }
-
-    private static final int PAD = 10, ROW_H = 16, TAB_H = 14, TAB_GAP = 3, FOOTER_H = 24, BAR_W = 3;
+    private static final int PAD = 12, ROW_H = 19, TAB_H = 18, TAB_GAP = 4, FOOTER_H = 24, BAR_W = 3;
     private static final HudConfig D = HudConfig.DEFAULTS;
     private static final PlayerConfig PD = PlayerConfig.DEFAULTS;
     private static final boolean LINUX = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("linux");
 
     private final Screen parent;
-    private Tab tab = Tab.WIDGET;
+    private Tab tab;
     private EditBox search;
     private String query = "";
     private int searchX, searchW;
@@ -69,7 +71,6 @@ public class HudConfigScreen extends ModScreen {
     private Row dragRow;
     private boolean dragBar;
     private Hotkeys.Action listening;
-    private long lastDemo;
     private boolean resetArmed;
     private long resetArmedAt;
 
@@ -85,14 +86,18 @@ public class HudConfigScreen extends ModScreen {
     private final Button[] rowHits = new Button[32];
 
     public HudConfigScreen(Screen parent) {
-        super(Component.literal(MusicPlayerMod.NAME));
-        this.parent = parent;
+        this(parent, Tab.WIDGET);
     }
 
-    public static HudConfigScreen playerTab(Screen parent) {
-        HudConfigScreen s = new HudConfigScreen(parent);
-        s.tab = Tab.PLAYER;
-        return s;
+    public static HudConfigScreen fromPlayer(Screen parent) {
+        return new HudConfigScreen(parent, Tab.PLAYER);
+    }
+
+    private HudConfigScreen(Screen parent, Tab initial) {
+        super(Component.literal(MusicPlayerMod.NAME));
+        this.parent = parent;
+        Tab remembered = cfg().settingsTab;
+        tab = remembered == null ? initial : remembered;
     }
 
     private static HudConfig cfg() { return HudConfig.get(); }
@@ -185,14 +190,23 @@ public class HudConfigScreen extends ModScreen {
         resetArmed = false;
         if (tab == Tab.KEYS) { Hotkeys.resetAll(); listening = null; }
         for (Row r : rows) if (r.reset != null) r.reset.run();
+        if(tab==Tab.WORLD){
+            cfg().worldScene = D.worldScene;
+            cfg().worldSide = D.worldSide;
+            cfg().worldSpread = D.worldSpread;
+            cfg().sceneTempo = D.sceneTempo;
+            cfg().sceneLight = D.sceneLight;
+            cfg().sceneRadius = D.sceneRadius;
+            rebuild();
+        }
         if (tab == Tab.GENERAL) PlayerController.I.reopenAudio();
         if (tab == Tab.PLAYER) { pcfg().save(); GuiFit.fit(this, 456, 316); rebuild(); }
         touched();
     }
 
     private void rebuild() {
-        pw = Math.min(width - 16, 440);
-        ph = Math.min(height - 16, 300);
+        pw = Math.min(width - 16, 506);
+        ph = Math.min(height - 16, 336);
         py = (height - ph) / 2;
         px = (width - pw) / 2;   // всегда по центру
         searchW = Math.min(150, pw / 2 - PAD);
@@ -258,7 +272,7 @@ public class HudConfigScreen extends ModScreen {
         while (pad > 3 && textSum + tabs.length * pad * 2 + (tabs.length - 1) * TAB_GAP > avail) pad--;
         int widest = 0;
         for (int v : tw) widest = Math.max(widest, v);
-        boolean oneRow = (widest + 8) * tabs.length + (tabs.length - 1) * TAB_GAP <= avail;
+        boolean oneRow = (widest + 19) * tabs.length + (tabs.length - 1) * TAB_GAP <= avail;
         int top = py + 22;
         if (oneRow) {
             placeTabRow(0, tabs.length, tw, pad, top, avail);
@@ -272,13 +286,16 @@ public class HudConfigScreen extends ModScreen {
     }
 
     private void placeTabRow(int from, int to, int[] tw, int pad, int y, int avail) {
-        // во второй строке столько же «мест», сколько в первой: вкладки обеих строк одной ширины, вторая по центру
-        int n = to - from, slots = Math.max(n, (Tab.values().length + 1) / 2);
-        if (to - from == Tab.values().length) slots = n;
-        int each = (avail - (slots - 1) * TAB_GAP) / slots;
-        int x = px + PAD + (avail - (n * each + (n - 1) * TAB_GAP)) / 2;
-        for (int i = from; i < to; i++) {
-            int w = each;
+        int n=to-from, usable=avail-(n-1)*TAB_GAP;
+        int need=0;
+        for(int i=from;i<to;i++)need+=tw[i]+19;
+        int x=px+PAD, used=0;
+        for(int i=from;i<to;i++){
+            int remain=to-i;
+            int w=remain==1?usable-used:Math.max(28,tw[i]+19+(usable-used-need)/remain);
+            w=Math.min(w,usable-used-28*(remain-1));
+            used+=w;
+            need-=tw[i]+19;
             tabRects[i][0] = x; tabRects[i][1] = y; tabRects[i][2] = w; tabRects[i][3] = TAB_H;
             x += w + TAB_GAP;
         }
@@ -314,7 +331,29 @@ public class HudConfigScreen extends ModScreen {
                 rows.add(slider("offset_x", -100, 400, 1, D.offsetX, () -> c.offsetX, v -> c.offsetX = (int) v, HudConfigScreen::px));
                 rows.add(slider("offset_y", -100, 400, 1, D.offsetY, () -> c.offsetY, v -> c.offsetY = (int) v, HudConfigScreen::px));
             }
+            case SOUND -> {
+                rows.add(header("mixing"));
+                rows.add(toggle("crossfade",false,()->p.crossfade,v->p.crossfade=v));
+                rows.add(slider("fade_seconds",1,12,1,5,()->p.fadeSeconds,v->p.fadeSeconds=(int)v,HudConfigScreen::seconds));
+                rows.add(toggle("normalize",false,()->p.normalize,v->p.normalize=v));
+                rows.add(header("equalizer"));
+                rows.add(toggle("audio_eq",false,()->p.equalizer,v->p.equalizer=v));
+                for(int i=0;i<10;i++) {
+                    int band=i;
+                    rows.add(slider("band"+band,-12,12,1,0,()->p.eqDb[band],v->p.setBand(band,(int)v),
+                            v->(v>0?"+":"")+(int)v+" dB"));
+                }
+                rows.add(button("eq_flat",()->p.eqDb=new int[10],false));
+                rows.add(header("stats"));
+                rows.add(toggle("local_stats",true,()->p.localStats,v->p.localStats=v));
+                rows.add(button("stats",()->Game.open(new StatsScreen(this)),false));
+            }
             case LYRICS -> {
+                rows.add(toggle("music_notes",true,()->p.musicNotes,v->p.musicNotes=v));
+                rows.add(toggle("smooth_lyrics",true,()->p.smoothLyrics,v->p.smoothLyrics=v));
+                rows.add(toggle("translate_lyrics",false,()->p.translateLyrics,v->p.translateLyrics=v));
+                rows.add(choice("translator",PD.translator,()->p.translator,v->p.translator=v));
+                rows.add(note(T.get("translation.disclosure")));
                 rows.add(choice("lyrics_mode", D.lyricsMode, () -> c.lyricsMode, v -> c.lyricsMode = v));
                 rows.add(toggle("card_lyrics", D.cardLyrics, () -> c.cardLyrics, v -> c.cardLyrics = v));
                 rows.add(toggle("word_karaoke", D.lyricsWordKaraoke, () -> c.lyricsWordKaraoke, v -> c.lyricsWordKaraoke = v));
@@ -341,19 +380,35 @@ public class HudConfigScreen extends ModScreen {
             }
             case WORLD -> {
                 rows.add(toggle("world_enabled", D.worldLyrics, () -> c.worldLyrics, v -> c.worldLyrics = v));
+                rows.add(new WorldStyleRow(c));
+                boolean manual = c.worldScene == HudConfig.WorldScene.MANUAL;
+                if (!manual) rows.add(new ChoiceRow<>("world_side", D.worldSide, () -> c.worldSide, v -> c.worldSide = v) {
+                    @Override void changed() { refreshConditionalRows(); touched(); }
+                });
+                rows.add(button("demo", () -> { exampleStart = System.nanoTime(); WorldLyricsRenderer.demo(); }, false));
                 rows.add(toggle("world_with_hud", D.lyricsWithWorld, () -> c.lyricsWithWorld, v -> c.lyricsWithWorld = v));
                 rows.add(choice("world_mode", D.worldMode, () -> c.worldMode, v -> c.worldMode = v));
                 rows.add(choice("follow", D.worldFollowStyle, () -> c.worldFollowStyle, v -> c.worldFollowStyle = v));
-                rows.add(choice("word_layout", D.worldLayout, () -> c.worldLayout, v -> c.worldLayout = v));
+                if(manual)rows.add(choice("word_layout", D.worldLayout, () -> c.worldLayout, v -> c.worldLayout = v));
                 rows.add(header("look"));
                 rows.add(slider("size", 0.5, 2.5, 0.1, D.worldScale, () -> c.worldScale, v -> c.worldScale = (float) v, HudConfigScreen::pct));
                 rows.add(slider("distance", 3, 30, 0.5, D.worldDistance, () -> c.worldDistance, v -> c.worldDistance = (float) v, HudConfigScreen::blocks));
                 rows.add(slider("height", -1.5, 3, 0.1, D.worldHeight, () -> c.worldHeight, v -> c.worldHeight = (float) v, HudConfigScreen::blocksSigned));
-                rows.add(slider("world_spread", 15, 90, 1, D.worldSpread, () -> c.worldSpread, v -> c.worldSpread = (float) v, HudConfigScreen::degrees));
+                if (manual) rows.add(slider("world_spread", 15, 90, 1, D.worldSpread, () -> c.worldSpread, v -> c.worldSpread = (float) v, HudConfigScreen::degrees));
+                else if (c.worldSide != HudConfig.WorldSide.CENTER)
+                    rows.add(slider("world_offset", 15, 90, 1, D.worldSpread, () -> c.worldSpread, v -> c.worldSpread = (float) v,
+                            v -> percent(Math.round(35 * v / 57))));
                 rows.add(toggle("see_through", D.worldSeeThrough, () -> c.worldSeeThrough, v -> c.worldSeeThrough = v));
                 rows.add(toggle("text_shadow", D.worldShadow, () -> c.worldShadow, v -> c.worldShadow = v));
                 rows.add(button("lyrics_font", () -> Game.open(new FontScreen(this)), false));
-                rows.add(button("demo", WorldLyricsRenderer::demo, false));
+                if(!manual){
+                    rows.add(slider("world_speed", 25, 300, 5, D.sceneTempo, () -> c.sceneTempo, v -> c.sceneTempo = (int) v, HudConfigScreen::percent));
+                    if (c.worldScene != HudConfig.WorldScene.FILM) {
+                        rows.add(slider("world_glow_strength", 0, 100, 5, D.sceneLight, () -> c.sceneLight, v -> c.sceneLight = (int) v, HudConfigScreen::percent));
+                        rows.add(slider("world_glow_size", 50, 250, 10, D.sceneRadius, () -> c.sceneRadius, v -> c.sceneRadius = (int) v, HudConfigScreen::percent));
+                    }
+                    break;
+                }
                 rows.add(header("animation"));
                 rows.add(choice("world_anim", D.worldAnim, () -> c.worldAnim, v -> c.worldAnim = v));
                 rows.add(choice("world_unit", D.worldUnit, () -> c.worldUnit, v -> c.worldUnit = v));
@@ -363,6 +418,7 @@ public class HudConfigScreen extends ModScreen {
                 rows.add(slider("world_speed", 25, 300, 5, D.worldAnimSpeed, () -> c.worldAnimSpeed, v -> c.worldAnimSpeed = (int) v, HudConfigScreen::percent));
                 rows.add(slider("world_bounce", 0, 300, 10, D.worldBounce, () -> c.worldBounce, v -> c.worldBounce = (int) v, HudConfigScreen::percent));
                 rows.add(header("colors"));
+                rows.add(choice("world_finish", D.worldFinish, () -> c.worldFinish, v -> c.worldFinish = v));
                 rows.add(choice("world_color", D.worldColor, () -> c.worldColor, v -> c.worldColor = v));
                 rows.add(plainSwatches("world_accent", D.worldAccent, () -> c.worldAccent, v -> c.worldAccent = v));
                 rows.add(plainSwatches("world_accent2", D.worldAccent2, () -> c.worldAccent2, v -> c.worldAccent2 = v));
@@ -465,6 +521,7 @@ public class HudConfigScreen extends ModScreen {
                 rows.add(note(T.get("note.keys")));
             }
             case GENERAL -> {
+                rows.add(button("stats",()->Game.open(new StatsScreen(this)),false));
                 rows.add(toggle("master", D.master, () -> c.master, v -> c.master = v));
                 rows.add(toggle("hide_with_gui", D.hideWithGui, () -> c.hideWithGui, v -> c.hideWithGui = v));
                 rows.add(toggle("hide_on_tab", D.hideOnTab, () -> c.hideOnTab, v -> c.hideOnTab = v));
@@ -473,6 +530,16 @@ public class HudConfigScreen extends ModScreen {
                 rows.add(choice("audio_backend", PD.audioBackend, () -> p.audioBackend, v -> { p.audioBackend = v; p.save(); PlayerController.I.reopenAudio(); }));
                 rows.add(new DeviceRow());
                 rows.add(toggle("duck", PD.duckWhenInactive, () -> p.duckWhenInactive, v -> p.duckWhenInactive = v));
+                rows.add(header("ym"));
+                rows.add(toggle("ymremote", PD.ymRemote, () -> p.ymRemote, v -> {
+                    p.ymRemote = v;
+                    refreshConditionalRows();
+                }));
+                if (p.ymRemote) {
+                    var device = PlayerController.I.yandex.remote;
+                    rows.add(new ButtonRow("ym_reconnect", () -> T.get(device.statusKey()), device::reconnect, false));
+                }
+                rows.add(choice("ymquality", PD.ymQuality, () -> p.ymQuality, v -> p.ymQuality = v));
                 rows.add(header("platforms"));
                 rows.add(toggle("full_tracks", PD.fullTracksViaYoutube, () -> p.fullTracksViaYoutube, v -> p.fullTracksViaYoutube = v));
                 rows.add(choice("ytdlp", PD.ytDlp, () -> p.ytDlp, v -> { p.ytDlp = v; p.save(); dev.musicplayer.provider.YtDlp.updateAsync(); }));
@@ -582,7 +649,8 @@ public class HudConfigScreen extends ModScreen {
 
         /** Название слева, по центру строки; длинное обрезается многоточием до левого края контрола. */
         void label(String text, int maxW) {
-            g().text(font, ellipsize(text, maxW), x, y + (h - 8) / 2, PlayerTheme.TEXT_MAIN);
+            rowSymbol(g(),id,x+1,y+(h-9)/2,th.accentInk);
+            g().text(font, ellipsize(text, Math.max(0,maxW-15)), x+15, y + (h - 8) / 2, PlayerTheme.TEXT_MAIN);
         }
 
         boolean inside(double mx, double my) { return mx >= x && mx < x + w && my >= y && my < y + h; }
@@ -593,11 +661,7 @@ public class HudConfigScreen extends ModScreen {
     private Canvas g() { return graphics; }
 
     private void touched() {
-        if (activeTab() != Tab.WORLD) return;
-        long now = System.currentTimeMillis();
-        if (now - lastDemo < 700) return;
-        lastDemo = now;
-        WorldLyricsRenderer.demo();
+        if (activeTab() == Tab.WORLD) exampleStart = System.nanoTime();
     }
 
     private Row toggle(String id, boolean def, BooleanSupplier get, Consumer<Boolean> set) {
@@ -659,36 +723,119 @@ public class HudConfigScreen extends ModScreen {
     private int choiceW(int rowW) { return Math.max(96, Math.min(140, rowW * 2 / 5)); }
 
     private <E extends Enum<E>> Row choice(String id, E def, Supplier<E> get, Consumer<E> set) {
-        Row r = new Row(id, ROW_H) {
-            @Override void draw(boolean hover) {
-                int bw = choiceW(w);
-                label(T.get("set." + id), w - bw - 8);
-                int bx = x + w - bw, by = y + 1;
-                PlayerTheme.rrect(g(), bx, by, bw, h - 2, 3, hover ? th.hover : th.trackBg);
-                String v = ellipsize(HudConfig.label(get.get()), bw - (hover ? 20 : 8));
-                g().text(font, v, bx + (bw - font.width(v)) / 2, y + (h - 8) / 2, PlayerTheme.TEXT_MAIN);
-                if (hover) {
-                    int ay = by + (h - 2) / 2;
-                    PlayerTheme.tri(g(), bx + 4, ay, 3, 5, false, th.accent);
-                    PlayerTheme.tri(g(), bx + bw - 7, ay, 3, 5, true, th.accent);
+        return new ChoiceRow<>(id, def, get, set);
+    }
+
+    private class ChoiceRow<E extends Enum<E>> extends Row {
+        private final E def;
+        private final Supplier<E> get;
+        private final Consumer<E> set;
+
+        ChoiceRow(String id, E def, Supplier<E> get, Consumer<E> set) {
+            this(id,def,get,set,ROW_H);
+        }
+        ChoiceRow(String id, E def, Supplier<E> get, Consumer<E> set, int height) {
+            super(id, height);
+            this.def = def;
+            this.get = get;
+            this.set = set;
+            reset = () -> set.accept(def);
+        }
+        void changed() { touched(); }
+        @Override void draw(boolean hover) {
+            int bw = choiceW(w);
+            label(T.get("set." + id), w - bw - 8);
+            int bx = x + w - bw, by = y + (h - ROW_H) / 2 + 1;
+            PlayerTheme.rrect(g(), bx, by, bw, ROW_H - 2, 3, hover ? th.hover : th.trackBg);
+            String v = ellipsize(HudConfig.label(get.get()), bw - (hover ? 20 : 8));
+            g().text(font, v, bx + (bw - font.width(v)) / 2, y + (h - 8) / 2, PlayerTheme.TEXT_MAIN);
+            if (hover) {
+                int ay = by + (ROW_H - 2) / 2;
+                PlayerTheme.tri(g(), bx + 4, ay, 3, 5, false, th.accent);
+                PlayerTheme.tri(g(), bx + bw - 7, ay, 3, 5, true, th.accent);
+            }
+        }
+        @Override String words() {
+            StringBuilder sb = new StringBuilder(super.words());
+            for (E e : def.getDeclaringClass().getEnumConstants()) sb.append(' ').append(HudConfig.label(e));
+            return sb.toString();
+        }
+        @Override boolean press(int button) {
+            // Номер кнопки мыши в этой версии игры ненадёжен: левая половина кнопки — назад, остальное — вперёд.
+            int bw = choiceW(w), bx = x + w - bw;
+            if (mouseX >= bx && mouseX < bx + bw / 2) set.accept(HudConfig.prev(get.get()));
+            else set.accept(HudConfig.next(get.get()));
+            changed();
+            return false;
+        }
+    }
+
+    private long exampleStart;
+
+    private void refreshConditionalRows() {
+        int scroll = first;
+        rebuild();
+        first = Math.min(scroll, maxFirst);
+    }
+
+    /** One normal choice control. The space between the name and the value is a live type sample. */
+    private final class WorldStyleRow extends ChoiceRow<HudConfig.WorldScene> {
+        private SceneText sample;
+        private WorldLyricsRenderer.StandardPreview standard;
+        private int fontStamp = -1;
+        private long lastDraw;
+
+        WorldStyleRow(HudConfig c) {
+            super("world_style", D.worldScene, () -> c.worldScene, v -> c.worldScene = v, 29);
+        }
+        @Override void changed() {
+            exampleStart = System.nanoTime();
+            WorldLyricsRenderer.stopDemo();
+            refreshConditionalRows();
+        }
+        @Override void draw(boolean hover) {
+            super.draw(hover);
+            HudConfig c = cfg();
+            int left = x + 25 + font.width(T.get("set.world_style"));
+            int right = x + w - choiceW(w) - 10;
+            if (right - left < 40) return;
+            long now = System.nanoTime();
+            if (lastDraw == 0 || now - lastDraw > 500_000_000L) exampleStart = now;
+            lastDraw = now;
+            if (fontStamp != LyricFonts.stamp()) {
+                sample = null;
+                standard = null;
+                fontStamp = LyricFonts.stamp();
+                exampleStart = now;
+            }
+            long elapsed = Math.max(0, (now - exampleStart) / 1_000_000L);
+            if (c.worldScene == HudConfig.WorldScene.MANUAL) {
+                if (standard == null) standard = new WorldLyricsRenderer.StandardPreview(font, T.get("world.sample"));
+                standard.draw(g(), c, (left + right) * .5f, y + h * .5f, right-left, h, elapsed);
+                return;
+            }
+            if (sample == null || sample.style != c.worldScene) {
+                sample = new SceneText(font, c.worldScene, new LyricLine(0, T.get("world.sample")), 2400, true);
+            }
+            float age = elapsed % 3450;
+            float scale = Math.min(1.05f, Math.min((right - left) / sample.width, (h - 6) / sample.height));
+            Canvas canvas = g();
+            canvas.pushMatrix();
+            canvas.translate((left + right) * .5f, y + h * .5f);
+            canvas.scale(scale, scale);
+            sample.paint((text, dx, dy, color, front, depth) -> {
+                canvas.pushMatrix();
+                if (depth > 0) {
+                    float perspective = 1 / (1 + depth);
+                    canvas.scale(perspective, perspective);
                 }
-            }
-            @Override String words() {
-                StringBuilder sb = new StringBuilder(super.words());
-                for (E e : def.getDeclaringClass().getEnumConstants()) sb.append(' ').append(HudConfig.label(e));
-                return sb.toString();
-            }
-            @Override boolean press(int button) {
-                // Номер кнопки мыши в этой версии игры ненадёжен: левая половина кнопки — назад, остальное — вперёд.
-                int bw = choiceW(w), bx = x + w - bw;
-                if (mouseX >= bx && mouseX < bx + bw / 2) set.accept(HudConfig.prev(get.get()));
-                else set.accept(HudConfig.next(get.get()));
-                touched();
-                return false;
-            }
-        };
-        r.reset = () -> set.accept(def);
-        return r;
+                canvas.translate(dx, dy);
+                canvas.textSeq(font, text, 0, 0, color, false);
+                canvas.popMatrix();
+            }, age, c.sceneTempo * .01f, Math.min(1, (3450-age)/260f), c.sceneLight * .01f, Math.min(1, c.sceneRadius * .01f),
+                    c.worldShadow, false);
+            canvas.popMatrix();
+        }
     }
 
     /** Готовые цвета и в конце серый квадрат: по нему открывается палитра для своего цвета (custom = -1, пока он не выбран). */
@@ -758,7 +905,7 @@ public class HudConfigScreen extends ModScreen {
             private static final int CELL = 10, GAP = 2;
             private int left() { return x + w - (CELL * 3 + GAP * 2); }
             @Override void draw(boolean hover) {
-                g().text(font, ellipsize(T.get("set." + id) + ": " + HudConfig.label(get.get()), left() - x - 8), x, y + (h - 8) / 2, PlayerTheme.TEXT_MAIN);
+                label(T.get("set." + id) + ": " + HudConfig.label(get.get()),left()-x-8);
                 HudConfig.Anchor cur = get.get();
                 for (HudConfig.Anchor a : HudConfig.Anchor.values()) {
                     int ax = left() + (a.h + 1) * (CELL + GAP), ay = y + 2 + (a.v + 1) * (CELL + GAP);
@@ -796,12 +943,13 @@ public class HudConfigScreen extends ModScreen {
     private Row tabHeader(Tab t) { return headerRow(tabName(t) + " ›", () -> selectTab(t)); }
 
     private Row headerRow(String name, Runnable click) {
-        Row r = new Row(null, 16) {
+        Row r = new Row(null, 23) {
             @Override void draw(boolean hover) {
-                String text = ellipsize(name.toUpperCase(Locale.ROOT), w - 20);
-                g().text(font, text, x, y + 6, click != null ? (hover ? PlayerTheme.TEXT_MAIN : th.accentInk) : PlayerTheme.TEXT_DIM);
-                int lx = x + font.width(text) + 6;
-                g().fill(lx, y + 10, x + w, y + 11, th.line);
+                String text = ellipsize(name.toUpperCase(Locale.ROOT), w - 28);
+                g().fill(x,y+8,x+2,y+17,th.accent);
+                g().text(font, text, x+7, y + 9, click != null && hover ? PlayerTheme.TEXT_MAIN : th.accentInk);
+                int lx = x + font.width(text) + 14;
+                g().fill(lx, y + 13, x + w, y + 14, th.line);
             }
             @Override boolean clickable() { return click != null; }
             @Override boolean press(int button) { if (click != null) click.run(); return false; }
@@ -1012,7 +1160,7 @@ public class HudConfigScreen extends ModScreen {
         mouseX = (int) ex;
         mouseY = (int) ey;
         boolean was = dragRow != null || dragBar;
-        if (dragRow != null) { lastDemo = 0; touched(); }
+        if (dragRow != null) touched();
         dragRow = null;
         dragBar = false;
         return was || super.onRelease(ex, ey, button);
@@ -1103,10 +1251,64 @@ public class HudConfigScreen extends ModScreen {
             boolean hover = in(r, mouseX, mouseY);
             int bg = active ? (hover ? th.accentHover : th.accent) : hover ? th.hover : th.trackBg;
             PlayerTheme.rrect(g, r[0], r[1], r[2], r[3], 3, bg);
-            String name = ellipsize(tabName(tabs[i]), r[2] - 4);
-            g.text(font, name, r[0] + (r[2] - font.width(name)) / 2, r[1] + (r[3] - 8) / 2,
-                    active ? PlayerTheme.ON_ACCENT : hover ? PlayerTheme.TEXT_MAIN : PlayerTheme.TEXT_MID);
+            String name = ellipsize(tabName(tabs[i]),r[2]-17);
+            int fg=active?PlayerTheme.ON_ACCENT:hover?PlayerTheme.TEXT_MAIN:PlayerTheme.TEXT_MID;
+            int start=r[0]+Math.max(2,(r[2]-12-font.width(name))/2);
+            drawSymbol(g,tabs[i],start,r[1]+(r[3]-9)/2,active?fg:th.accentInk);
+            g.text(font,name,start+12,r[1]+(r[3]-8)/2,fg);
         }
+    }
+
+    private static void rowSymbol(Canvas g,String id,int x,int y,int color) {
+        String key=id==null?"":id;
+        int[] bits=switch(key){
+            case "widget_enabled" -> new int[]{511,257,381,257,325,341,325,257,511};
+            case "layout","style","volume_style" -> new int[]{511,273,273,273,287,273,273,273,511};
+            case "show_mode","show_cover","hide_with_gui" -> new int[]{0,0,124,130,273,130,124,0,0};
+            case "show_on_start" -> new int[]{128,192,224,240,248,240,224,192,128};
+            case "show_on_end" -> new int[]{0,254,254,254,254,254,254,254,0};
+            case "accent","wave_color","world_color","custom_bg" -> new int[]{56,198,325,273,385,146,68,36,24};
+            case "scale","ui_scale","window_scale","cover_size" -> new int[]{7,3,5,8,16,32,320,384,448};
+            case "background","opacity","dim","tint" -> new int[]{511,341,427,341,427,341,427,341,511};
+            case "cover","cover_art" -> new int[]{511,257,321,257,265,341,419,257,511};
+            case "time","seconds","fade_seconds" -> new int[]{124,146,273,273,285,257,257,130,124};
+            case "position","offset_x","offset_y","anchor" -> new int[]{16,56,16,146,511,146,16,56,16};
+            case "crossfade" -> new int[]{0,385,66,36,24,36,66,385,0};
+            case "translate_lyrics","translator" -> new int[]{124,146,297,511,297,511,297,146,124};
+            case "local_stats" -> new int[]{0,1,1,17,17,81,81,0,511};
+            case "music_notes","word_karaoke","smooth_lyrics" -> new int[]{63,33,33,33,33,231,231,198,0};
+            default -> null;
+        };
+        if(bits!=null){paintBits(g,bits,x,y,color);return;}
+        Tab symbol=key.contains("color") || key.contains("accent")?Tab.VISUALIZER:
+                key.contains("volume") || key.contains("sound")?Tab.VOLUME:
+                key.contains("equalizer") || key.startsWith("band") || key.startsWith("viz")?Tab.SOUND:
+                key.contains("lyric") || key.contains("font")?Tab.LYRICS:
+                key.startsWith("world")?Tab.WORLD:key.startsWith("cinema")?Tab.CINEMA:
+                key.equals("key")?Tab.KEYS:key.startsWith("ym")?Tab.PLAYER:Tab.GENERAL;
+        drawSymbol(g,symbol,x,y,color);
+    }
+
+    private static void drawSymbol(Canvas g,Tab tab,int x,int y,int color) {
+        int[] bits=switch(tab) {
+            case WIDGET -> new int[]{0,511,257,381,257,365,257,511,0};
+            case LYRICS -> new int[]{30,18,18,18,114,246,236,96,0};
+            case WORLD -> new int[]{56,198,325,325,511,325,325,198,56};
+            case VOLUME -> new int[]{0,34,101,229,485,229,101,34,0};
+            case SOUND -> new int[]{68,84,340,341,341,341,85,81,16};
+            case VISUALIZER -> new int[]{0,16,20,84,341,341,84,16,0};
+            case CINEMA -> new int[]{0,0,504,267,271,267,504,0,0};
+            case PLAYER -> new int[]{128,192,224,240,248,240,224,192,128};
+            case KEYS -> new int[]{0,511,257,341,257,381,257,511,0};
+            case GENERAL -> new int[]{68,68,511,68,16,511,16,68,68};
+            case TIPS -> new int[]{56,68,130,130,68,40,56,0,56};
+            case INFO -> new int[]{16,16,0,48,16,16,16,16,56};
+        };
+        paintBits(g,bits,x,y,color);
+    }
+    private static void paintBits(Canvas g,int[] bits,int x,int y,int color){
+        for(int row=0;row<9;row++)for(int col=0;col<9;col++)
+            if((bits[row]&(256>>col))!=0)g.fill(x+col,y+row,x+col+1,y+row+1,color);
     }
 
     private void drawRows(Canvas g) {
@@ -1157,21 +1359,26 @@ public class HudConfigScreen extends ModScreen {
         else { footerButton(g, resetBtn, right, fy, reset, resetArmed); right -= 5 + footerW; }
         footerButton(g, editorBtn, right, fy, editor, false);
 
-        // подсказка к строке под курсором — между кнопками, одной строкой
+        // Keep the entire hint above or below the hovered control.
         String text = null;
         for (Row r : shown) if (r.inside(mouseX, mouseY) && r.hint() != null) { text = r.hint(); break; }
         if (text == null && in(resetBtn, mouseX, mouseY)) text = T.get("hint.reset_tab");
         if (text == null && in(editorBtn, mouseX, mouseY)) text = T.get("hint.hud_editor");
         if (text != null) {
-            int hx = backBtn[0] + backBtn[2] + 8, hw = editorBtn[0] - 8 - hx;
-            if (hw > 30) {
-                List<FormattedCharSequence> lines = font.split(Component.literal(text), hw);
-                if (lines.size() == 1) g.text(font, lines.get(0), hx + (hw - font.width(lines.get(0))) / 2, fy + 4, PlayerTheme.TEXT_DIM);
-                else for (int i = 0; i < 2; i++) {
-                    String part = i == 1 && lines.size() > 2 ? ellipsize(flat(lines.get(1)) + " " + flat(lines.get(2)), hw) : flat(lines.get(i));
-                    g.text(font, part, hx, fy - 1 + i * (font.lineHeight + 1), PlayerTheme.TEXT_DIM);
-                }
-            }
+            int limit = Math.min(pw - 24, width - 24);
+            int wrap = Math.min(limit, Math.max(180, Math.min(330, font.width(text))));
+            List<FormattedCharSequence> lines = font.split(Component.literal(text), wrap);
+            int line = font.lineHeight + 2;
+            if (lines.size()*line + 24 > Math.max(mouseY,height-mouseY))
+                lines = font.split(Component.literal(text), limit);
+            int boxW = 16;
+            for (var row : lines) boxW = Math.max(boxW,font.width(row)+16);
+            int boxH = 10 + line*lines.size();
+            int x = Math.max(4,Math.min(width-boxW-4,mouseX+10));
+            int y = mouseY+14+boxH <= height-4 ? mouseY+14 : Math.max(4,mouseY-boxH-12);
+            Shapes.fill(g,x,y,boxW,boxH,4,0xFF000000 | th.panelTop);
+            Shapes.ring(g,x,y,boxW,boxH,4,th.accent);
+            for (int i=0;i<lines.size();i++) g.text(font,lines.get(i),x+8,y+6+i*line,PlayerTheme.TEXT_MAIN);
         }
     }
 
@@ -1184,6 +1391,7 @@ public class HudConfigScreen extends ModScreen {
     @Override
     public void removed() {
         OPEN = false;   // при переходе в редактор его init() включит флаг снова
+        cfg().settingsTab = tab;
         cfg().save();
         pcfg().save();
         SnowStore.save();

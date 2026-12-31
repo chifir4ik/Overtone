@@ -31,6 +31,28 @@ final class ShareResolver {
             MusicProvider same = ctl.provider(p);
             if (same != null && same.isLoggedIn()) return CompletableFuture.completedFuture(shown(s));
         }
+        if (p == Platform.LOCAL && !s.title().isBlank() && s.durationMs() > 0) {
+            // Match on the listener's machine. The host never sends a path or a local ID.
+            return ctl.local.search(s.title()).handle((items, error) ->
+                    error == null ? localCopy(s, items) : null).thenCompose(copy ->
+                    copy == null ? online(ctl, s) : CompletableFuture.completedFuture(copy));
+        }
+        return online(ctl, s);
+    }
+
+    private static Track localCopy(ShareProto.State s, List<Track> items) {
+        Track match = null;
+        for (Track t : items) {
+            if (t.title() == null || t.artist() == null || !s.title().strip().equalsIgnoreCase(t.title().strip())
+                    || !s.artist().strip().equalsIgnoreCase(t.artist().strip())
+                    || t.durationMs() <= 0 || Math.abs(t.durationMs() - s.durationMs()) > 1000) continue;
+            if (match != null) return null; // Ambiguous local versions, use the usual lookup.
+            match = t;
+        }
+        return match;
+    }
+
+    private static CompletableFuture<Track> online(PlayerController ctl, ShareProto.State s) {
         List<MusicProvider> where = new ArrayList<>();
         if (ctl.yandex.isLoggedIn()) where.add(ctl.yandex);
         where.add(ctl.youtube);          // каталог больше, чем у SoundCloud, и аккаунт не нужен

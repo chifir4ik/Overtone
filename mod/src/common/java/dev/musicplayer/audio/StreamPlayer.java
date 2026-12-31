@@ -20,7 +20,7 @@ public class StreamPlayer implements AudioEngine {
     private final String threadName;
     private byte[] data;
     private Runnable onEnd;
-    private Session session;
+    private volatile Session session;
     private volatile boolean paused;
     private volatile float volume = 0.8f;
     private volatile long lastPositionMs;
@@ -89,7 +89,34 @@ public class StreamPlayer implements AudioEngine {
         session = null;
     }
 
-    private final class Session implements Runnable {
+    @Override public synchronized Tail detach() {
+        Session s=session;
+        if (s==null || !s.alive || s.out==null || paused) return null;
+        s.detached=true;
+        session=null;
+        data=null;
+        return s;
+    }
+
+    private final class Session implements Runnable, Tail {
+        final AudioEffects effects=new AudioEffects();
+        volatile boolean detached, tailPaused;
+        public void gain(float value) {
+            PcmOut output=out;
+            if(output!=null && alive && !stop) output.setVolume(value);
+        }
+        public void pause(boolean value) {
+            tailPaused=value;
+            PcmOut output=out;
+            if(output!=null && alive && !stop) {
+                if(value) output.stop(); else output.start();
+            }
+        }
+        public void finish() {
+            stop=true;
+            PcmOut output=out;
+            if(output!=null && alive) try {output.stop(); output.flush();} catch(Exception ignored) {}
+        }
         final byte[] raw;
         final long startMs;
         final Runnable end;
@@ -121,9 +148,9 @@ public class StreamPlayer implements AudioEngine {
                         format.getSampleRate(), format.getChannels(), l.describe());
                 pump(src, l, format.getFrameSize());
                 if (!stop) l.drain();
-                if (!stop && end != null) { lastPositionMs = position(); end.run(); }
+                if (!stop && !detached && end != null) { lastPositionMs = position(); end.run(); }
             } catch (Throwable e) {
-                if (!stop) {
+                if (!stop && !detached) {
                     dev.musicplayer.MusicPlayerMod.LOGGER.warn("Audio session failed", e);
                     Consumer<Throwable> cb = onError;
                     if (cb != null) cb.accept(e);
@@ -138,7 +165,7 @@ public class StreamPlayer implements AudioEngine {
             byte[] buf = new byte[frameSize * 2048];
             int n;
             while (!stop && (n = src.read(buf)) > 0) {
-                while (paused && !stop) {
+                while ((detached ? tailPaused : paused) && !stop) {
                     if (l.isRunning()) l.stop();
                     Thread.sleep(30);
                 }
@@ -146,6 +173,7 @@ public class StreamPlayer implements AudioEngine {
                 if (!l.isRunning()) l.start();
                 AudioFormat lf = l.format();
                 dev.musicplayer.viz.Spectrum.feedPcm16(buf, n, lf.getChannels(), lf.getSampleRate(), l.bufferedBytes() + n);
+                effects.process(buf,n,lf.getChannels(),lf.getSampleRate());
                 l.write(buf, 0, n);
             }
         }

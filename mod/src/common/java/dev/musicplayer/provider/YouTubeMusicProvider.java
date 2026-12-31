@@ -48,7 +48,7 @@ public final class YouTubeMusicProvider extends StreamingProvider {
     private static final String PARAMS_ALBUMS = "EgWKAQIYAWoMEA4QChADEAQQCRAF";
     private static final String PARAMS_ARTISTS = "EgWKAQIgAWoMEA4QChADEAQQCRAF";
     private static final String PARAMS_PLAYLISTS = "EgeKAQQoAEABagwQDhAKEAMQBBAJEAU=";
-    private static final Pattern TIME = Pattern.compile("^\\d{1,2}(:\\d{2}){1,2}$");
+    private static final Pattern TIME = Pattern.compile("^\\d{1,3}(:[0-5]\\d){1,2}$");
     private static final Pattern THUMB_SIZE = Pattern.compile("=w\\d+-h\\d+");
     private static final int CHUNK = 1 << 20;
 
@@ -80,6 +80,13 @@ public final class YouTubeMusicProvider extends StreamingProvider {
     private final long[] adaptiveBlockedUntil = new long[CLIENTS.size()];
 
     private volatile String visitorData;
+    // A search failure must not disable working playlists, artists or single links.
+    private final Map<String, Long> catalogPauseUntil = new ConcurrentHashMap<>();
+
+    private static final class CatalogUnavailable extends IOException {
+        CatalogUnavailable() { super("YouTube Music: HTTP 403"); }
+    }
+
     private volatile int preferredClient;
     /** Найденные на YouTube копии треков Apple Music и Deezer: «исполнитель|название» → videoId. */
     private final Map<String, String> mirrors = new ConcurrentHashMap<>();
@@ -140,9 +147,13 @@ public final class YouTubeMusicProvider extends StreamingProvider {
                 return new Opened(page(new MusicEntity(MusicEntity.Kind.PLAYLIST, mix ? list : "VL" + list, "", "", null), video), video);
             }
             if (video != null) {
-                List<Track> one = panel(video, null);
-                if (one.isEmpty()) throw new IOException(T.get("err.yt_no_video"));
-                return new Opened(new Page(null, one.subList(0, 1), List.of()), video);
+                List<Track> one;
+                try { one = panel(video, null); }
+                catch (CatalogUnavailable denied) { one = List.of(); }
+                // A partial queue can start with a recommendation rather than the requested video.
+                Track requested = one.stream().filter(t -> video.equals(t.id())).findFirst().orElse(null);
+                if (requested == null) requested = YouTubeCatalog.video(video);
+                return new Opened(new Page(null, List.of(requested), List.of()), video);
             }
             String browse = group(BROWSE, s);
             if (browse == null) throw new IOException(T.get("err.yt_not_link"));
@@ -187,6 +198,8 @@ public final class YouTubeMusicProvider extends StreamingProvider {
     }
 
     private JsonObject call(String endpoint, JsonObject body) throws Exception {
+        Long until = catalogPauseUntil.get(endpoint);
+        if (until != null && System.nanoTime() - until < 0) throw new CatalogUnavailable();
         JsonObject client = new JsonObject();
         client.addProperty("clientName", "WEB_REMIX");
         client.addProperty("clientVersion", WEB_REMIX_VERSION);
@@ -197,6 +210,11 @@ public final class YouTubeMusicProvider extends StreamingProvider {
         ctx.add("client", client);
         body.add("context", ctx);
         SafeHttp.Reply r = API.send("POST", MUSIC + "/youtubei/v1/" + endpoint + "?prettyPrint=false", headers(), body.toString());
+        if (r.status() == 403) {
+            catalogPauseUntil.put(endpoint, System.nanoTime() + Duration.ofMinutes(10).toNanos());
+            MusicPlayerMod.LOGGER.info("YouTube Music: HTTP 403, pausing {} requests for 10 minutes", endpoint);
+            throw new CatalogUnavailable();
+        }
         if (r.status() / 100 != 2) throw new IOException("YouTube Music: HTTP " + r.status());
         JsonObject o = parse(r.body());
         String v = Json.str(Json.obj(o, "responseContext"), "visitorData");
@@ -216,6 +234,14 @@ public final class YouTubeMusicProvider extends StreamingProvider {
     }
 
     List<Track> searchSongs(String q) throws Exception {
+        List<Track> songs;
+        try { songs = musicSongs(q); }
+        catch (CatalogUnavailable denied) { return YouTubeCatalog.search(q).tracks(); }
+        if (!songs.isEmpty() || q.isBlank()) return songs;
+        return YouTubeCatalog.search(q).tracks();
+    }
+
+    private List<Track> musicSongs(String q) throws Exception {
         JsonObject body = new JsonObject();
         body.addProperty("query", q);
         body.addProperty("params", PARAMS_SONGS);
@@ -241,20 +267,32 @@ public final class YouTubeMusicProvider extends StreamingProvider {
     }
 
     @Override public CompletableFuture<SearchAll> browseSearch(String q) {
-        CompletableFuture<List<Track>> songs = Background.run(() -> searchSongs(q));
-        CompletableFuture<List<MusicEntity>> artists = Background.run(() -> searchEntities(q, PARAMS_ARTISTS, MusicEntity.Kind.ARTIST));
-        CompletableFuture<List<MusicEntity>> albums = Background.run(() -> searchEntities(q, PARAMS_ALBUMS, MusicEntity.Kind.ALBUM));
-        CompletableFuture<List<MusicEntity>> playlists = Background.run(() -> searchEntities(q, PARAMS_PLAYLISTS, MusicEntity.Kind.PLAYLIST));
-        return songs.thenCompose(s -> artists.exceptionally(e -> List.of())
-                .thenCombine(albums.exceptionally(e -> List.of()), (ar, al) -> new Object[]{ar, al})
-                .thenCombine(playlists.exceptionally(e -> List.of()), (pair, pl) -> {
-                    @SuppressWarnings("unchecked") List<MusicEntity> ar = (List<MusicEntity>) pair[0];
-                    @SuppressWarnings("unchecked") List<MusicEntity> al = (List<MusicEntity>) pair[1];
-                    List<MusicEntity> pls = new ArrayList<>();
-                    pls.add(MusicEntity.MINE);
-                    pls.addAll(pl);
-                    return new SearchAll(s, ar, al, pls);
-                }));
+        // A refused catalog request previously caused four simultaneous errors per search.
+        // Ask for the optional tabs only after the main search has succeeded.
+        return Background.run(() -> musicSongs(q)).thenCompose(songs -> {
+            var artists = entities(q, PARAMS_ARTISTS, MusicEntity.Kind.ARTIST);
+            var albums = entities(q, PARAMS_ALBUMS, MusicEntity.Kind.ALBUM);
+            var playlists = entities(q, PARAMS_PLAYLISTS, MusicEntity.Kind.PLAYLIST);
+            return CompletableFuture.allOf(artists, albums, playlists).thenApply(v -> {
+                List<MusicEntity> pls = new ArrayList<>();
+                pls.add(MusicEntity.MINE);
+                pls.addAll(playlists.join());
+                return new SearchAll(songs, artists.join(), albums.join(), pls);
+            });
+        }).thenCompose(result -> {
+            // YouTube Music sometimes sends HTTP 200 with no items. Preserve real music categories.
+            if (!result.tracks().isEmpty() || q.isBlank()) return CompletableFuture.completedFuture(result);
+            return Background.run(() -> YouTubeCatalog.search(q)).thenApply(web ->
+                    new SearchAll(web.tracks(), result.artists(), result.albums(),
+                            result.playlists().size() > 1 ? result.playlists() : web.playlists()))
+                    .exceptionally(error -> result);
+        }).exceptionallyCompose(error -> error.getCause() instanceof CatalogUnavailable
+                ? Background.run(() -> YouTubeCatalog.search(q))
+                : CompletableFuture.failedFuture(error));
+    }
+
+    private CompletableFuture<List<MusicEntity>> entities(String q, String params, MusicEntity.Kind kind) {
+        return Background.run(() -> searchEntities(q, params, kind)).exceptionally(e -> List.of());
     }
 
     @Override public CompletableFuture<Page> open(MusicEntity e) {
@@ -272,7 +310,13 @@ public final class YouTubeMusicProvider extends StreamingProvider {
         }
         JsonObject body = new JsonObject();
         body.addProperty("browseId", e.id());
-        JsonObject r = call("browse", body);
+        JsonObject r;
+        try { r = call("browse", body); }
+        catch (CatalogUnavailable denied) {
+            if (e.kind() == MusicEntity.Kind.PLAYLIST && e.id().startsWith("VL"))
+                return YouTubeCatalog.playlist(e);
+            throw denied;
+        }
         MusicEntity src = titled(e, r);
         return switch (e.kind()) {
             case ARTIST -> {
@@ -293,6 +337,7 @@ public final class YouTubeMusicProvider extends StreamingProvider {
             default -> {
                 List<Track> list = withContinuations(r, 30);
                 // закрытый или удалённый плейлист: YouTube отвечает 200, но пустой страницей
+                if (list.isEmpty() && e.id().startsWith("VL")) yield YouTubeCatalog.playlist(e);
                 if (list.isEmpty()) throw new IOException(T.get("err.yt_private"));
                 // ссылка «Поделиться» на альбом (OLAK5uy_…) приходит без шапки: название и обложка есть у его треков
                 Track one = list.get(0);
@@ -390,8 +435,8 @@ public final class YouTubeMusicProvider extends StreamingProvider {
                 cover != null ? cover : defCover, Platform.YOUTUBE.id);
     }
 
-    private static long parseTime(String s) {
-        if (s == null) return 0;
+    static long parseTime(String s) {
+        if (s == null || !TIME.matcher(s).matches()) return 0;
         long total = 0;
         for (String p : s.split(":")) total = total * 60 + Long.parseLong(p);
         return total * 1000;
@@ -410,7 +455,7 @@ public final class YouTubeMusicProvider extends StreamingProvider {
         return runs.isEmpty() || !runs.get(0).isJsonObject() ? new JsonObject() : runs.get(0).getAsJsonObject();
     }
 
-    private static String text(JsonObject t) {
+    static String text(JsonObject t) {
         StringBuilder sb = new StringBuilder();
         for (JsonElement e : Json.array(t, "runs")) if (e.isJsonObject()) sb.append(Json.str(e.getAsJsonObject(), "text"));
         if (sb.length() == 0) return Json.str(t, "simpleText");
@@ -474,7 +519,7 @@ public final class YouTubeMusicProvider extends StreamingProvider {
         }
     }
 
-    private static JsonObject first(JsonElement root, String key) {
+    static JsonObject first(JsonElement root, String key) {
         List<JsonObject> l = all(root, key);
         return l.isEmpty() ? null : l.get(0);
     }
@@ -553,7 +598,7 @@ public final class YouTubeMusicProvider extends StreamingProvider {
     byte[] download(String videoId, Download d) throws Exception {
         if (visitorData == null) {
             // visitorData нужен, чтобы сервер не просил «подтвердить, что вы не бот»
-            try { searchSongs("music"); } catch (Exception e) { MusicPlayerMod.LOGGER.debug("YouTube: no visitorData ({})", e.toString()); }
+            try { musicSongs("music"); } catch (Exception e) { MusicPlayerMod.LOGGER.debug("YouTube: no visitorData ({})", e.toString()); }
         }
         IOException last = null;
         if (YtDlp.ready()) {

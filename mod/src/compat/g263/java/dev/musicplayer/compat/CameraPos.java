@@ -14,7 +14,7 @@ public final class CameraPos {
     private static boolean resolved;
 
     /** Позиция камеры главного вида; null, если найти не удалось. Имя метода менялось между версиями, поэтому ищем по типу. */
-    public static Vec3 get() {
+    private static Camera camera() {
         GameRenderer renderer = Minecraft.getInstance().gameRenderer;
         if (renderer == null) return null;
         try {
@@ -36,9 +36,19 @@ public final class CameraPos {
                     }
                 }
             }
-            if (cameraMethod != null) return ((Camera) cameraMethod.invoke(renderer)).position();
+            if (cameraMethod != null) return (Camera) cameraMethod.invoke(renderer);
         } catch (Throwable ignored) {
         }
         return null;
+    }
+
+    public static Vec3 get() {
+        Camera camera = camera();
+        return camera == null ? null : camera.position();
+    }
+
+    public static org.joml.Quaternionf rotation() {
+        Camera camera = camera();
+        return camera == null ? null : camera.rotation();
     }
 }

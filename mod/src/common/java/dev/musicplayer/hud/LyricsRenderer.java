@@ -27,6 +27,7 @@ public final class LyricsRenderer {
     private static List<LyricLine> lastLyrics;
     private static int lastIdx = -2;
     private static long changedAt;
+    private static float scrollIndex=-1;
 
     private static final List<Bit> bits = new ArrayList<>();
     private static final Random RND = new Random();
@@ -62,6 +63,14 @@ public final class LyricsRenderer {
         HudBounds.lyrics = null;
         if (cfg.lyricsMode == HudConfig.LyricsMode.OFF) { alpha = 0f; return; }
 
+        if (!preview && cfg.master && !Draw.hidden(cfg) && MusicNotes.visible() && !WorldLyricsRenderer.hidesHud()) {
+            int[] o=Draw.begin(c,cfg.lyricsAnchor,cfg.lyricsOffsetX,cfg.lyricsOffsetY,cfg.lyricsScale,86,32,1);
+            if(cfg.lyricsBackground>0)Draw.roundedRect(c,o[0],o[1],86,32,6,argb(0x101018,Math.round(255*cfg.lyricsBackground/100f)));
+            MusicNotes.draw(c,o[0]+43,o[1]+16,currentColor(cfg),14);
+            HudBounds.lyrics=Draw.lastBox;
+            c.pop();
+            return;
+        }
         Snapshot s = Snapshot.live();
         if (preview && (s == null || !s.synced)) s = Snapshot.demo();
 
@@ -79,7 +88,7 @@ public final class LyricsRenderer {
         alpha += ((wanted ? 1f : 0f) - alpha) * Math.min(1f, delta * (wanted ? 6f : 4f));
         float a = preview ? 1f : alpha;
         if (a >= 0.02f && s != null && s.synced) {
-            if (s.lyrics != lastLyrics) { lastLyrics = s.lyrics; lastIdx = -2; }
+            if (s.lyrics != lastLyrics) { lastLyrics = s.lyrics; lastIdx = -2; scrollIndex=idx; }
 
             runs = building;
             building = new HashMap<>();
@@ -95,6 +104,8 @@ public final class LyricsRenderer {
             float f = Draw.easeOut((now - changedAt) / 1_000_000f / 280f);
 
             Draw.lastBox = null;
+            if(!dev.musicplayer.config.PlayerConfig.get().smoothLyrics || Math.abs(idx-scrollIndex)>2)scrollIndex=idx;
+            else scrollIndex+=(idx-scrollIndex)*(1-(float)Math.exp(-delta*11));
             if (karaoke) drawKaraoke(c, cfg, s, idx, a, f);
             else drawSubtitle(c, cfg, s, idx, a, f);
             HudBounds.lyrics = Draw.lastBox;
@@ -415,6 +426,8 @@ public final class LyricsRenderer {
         List<String> cur = c.wrap(WidgetRenderer.lyricText(s.lyrics, idx), inner, 2);
         if (cur.isEmpty()) cur = List.of("♪");
         String next = idx + 1 < s.lyrics.size() ? c.trim(WidgetRenderer.lyricText(s.lyrics, idx + 1), inner) : null;
+        String translated=dev.musicplayer.lyrics.Translation.line(s.lyrics,idx);
+        if(!translated.isBlank())next=c.trim(translated,inner);
         String back = bgOf(s, idx);
         if (back != null) back = c.trim(back, inner);
 
@@ -467,7 +480,8 @@ public final class LyricsRenderer {
         final int pad = 8;
         int n = Math.max(2, cfg.lyricsLines), mid = cfg.lyricsShowPast ? n / 2 : 0;
         int w = cfg.lyricsWidth;
-        int slot = c.lineHeight() + 5;
+        boolean translated=!dev.musicplayer.lyrics.Translation.lines(s.lyrics).isEmpty();
+        int slot = c.lineHeight() + 5 + (translated?c.lineHeight()+2:0);
         int h = n * slot - 5 + pad * 2;
         int inner = w - pad * 2;
 
@@ -477,9 +491,10 @@ public final class LyricsRenderer {
             Draw.roundedRect(c, x, y, w, h, 6, argb(0x101018, Math.round(255 * (cfg.lyricsBackground / 100f) * a)));
         }
 
-        float shift = (1f - f);
+        float shift = idx-scrollIndex;
         int future = n - 1 - mid; // сколько строк после текущей помещается в блок
-        for (int r = 0; r < n; r++) {
+        for (int r = -1; r <= n; r++) {
+            if (r+shift < -0.5f || r+shift > n-0.5f) continue;
             int li = idx + (r - mid);
             if (li < 0 || li >= s.lyrics.size()) continue;
             boolean past = li < idx;
@@ -508,6 +523,11 @@ public final class LyricsRenderer {
                 if (colors == null) c.text(t, tx, ty, argb(color, a255(a * fade)), cfg.lyricsShadow);
                 else tokens(c, t, tx, ty, colors, 0, currentColor(cfg), Math.min(1f, d), a255(a * fade), cfg.lyricsShadow);
                 end = tx + tw;
+            }
+            if(translated) {
+                String tr=c.trim(dev.musicplayer.lyrics.Translation.line(s.lyrics,li),inner);
+                if(!tr.isBlank())c.text(tr,alignX(x,w,pad,c.textWidth(tr),singer),ty+c.lineHeight()+1,
+                        argb(C_DIM,a255(a*fade*0.9f)),cfg.lyricsShadow);
             }
             if (backW > 0) c.text(back, end + space, ty, argb(Draw.lerpRgb(color, C_DIM, 0.55f), a255(a * fade * 0.85f)), cfg.lyricsShadow);
         }

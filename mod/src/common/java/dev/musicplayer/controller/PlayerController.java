@@ -30,6 +30,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.function.BiConsumer;
+import net.minecraft.client.Minecraft;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -128,11 +130,18 @@ public final class PlayerController {
         providers.put(Platform.DEEZER, deezer);
         youtube.setReserve(List.of(local, yandex, soundcloud));   // по порядку: файл на диске, Яндекс, SoundCloud
         for (MusicProvider p : providers.values()) {
-            p.onFinished(() -> onTrackEnd(p));
+            p.onFinished(() -> {
+                long revision = playbackRevision;
+                onTrackEnd(p, revision);
+            });
             p.onAudioError(m -> {
                 dev.musicplayer.MusicPlayerMod.LOGGER.warn("Audio error ({}): {}", p.platform().id, m);
-                status = T.get("status.audio_error", m);
-                idle = true;
+                long revision = playbackRevision;
+                synchronized (this) {
+                    if (p != engine() || revision != playbackRevision) return;
+                    status = T.get("status.audio_error", m);
+                    idle = true;
+                }
             });   // idle — чтобы кнопка play пробовала снова
         }
         restoreSession();
@@ -165,8 +174,9 @@ public final class PlayerController {
         if (last != null) {
             current = last;
             idle = true;
-            int i = indexOf(saved, last.id());
-            if (i >= 0) { queue = saved; index = i; } else { queue = List.of(last); index = 0; }
+            int i = 0;
+            while (i < saved.size() && !last.sameRecording(saved.get(i))) i++;
+            if (i < saved.size()) { queue = saved; index = i; } else { queue = List.of(last); index = 0; }
         }
     }
 
@@ -175,7 +185,7 @@ public final class PlayerController {
         return -1;
     }
 
-    private void syncSession() {
+    private synchronized void syncSession() {
         SessionState st = SessionState.get();
         st.volume = volume;
         st.shuffle = shuffle;
@@ -190,10 +200,20 @@ public final class PlayerController {
     private void persist() { syncSession(); SessionState.markDirty(); }
 
     public void tickPersist() {
+        sampleWorld();
+        yandex.remote.tick(this, ShareClient.I.listening());
+        tickFade();
         applyVolume(false);
+        ListeningStats.tick(current,!idle && current!=null && engine().isPlaying(),PlayerConfig.get().localStats);
+        dev.musicplayer.lyrics.Translation.tick(lyrics);
         if (showingLibrary && platform == Platform.LOCAL && local.libraryVersion() != libraryVersion) {
             libraryVersion = local.libraryVersion();
-            local.likedTracks().thenAccept(this::setResults);
+            long revision = browseRevision;
+            int version = libraryVersion;
+            local.likedTracks().thenAccept(items -> Minecraft.getInstance().execute(() -> {
+                if (revision == browseRevision && showingLibrary && platform == Platform.LOCAL
+                        && version == local.libraryVersion()) setResults(items);
+            }));
         }
         if (pagesVersion != local.libraryVersion()) refreshLocalPages();
         SessionState.flushIfDirty(2000);
@@ -225,11 +245,26 @@ public final class PlayerController {
         return p != null && p.isLoggedIn();
     }
 
+    // Searches, library loads and page navigation share the same view. Apply only the
+    // latest intent on the game thread, including a switch away and back to the same service.
+    private long browseRevision;
+
+    private <R> void browse(CompletableFuture<R> request, BiConsumer<R, Throwable> apply) {
+        long revision = ++browseRevision;
+        request.whenComplete((result, error) -> Minecraft.getInstance().execute(() -> {
+            if (revision == browseRevision) apply.accept(result, error);
+        }));
+    }
+
     public synchronized void selectPlatform(Platform p) {
         if (p == null || !providers.containsKey(p)) return;
         boolean changed = platform != p;
         platform = p;
         if (changed) {
+            if (waveLoading && !waveActive) stopWave();
+            browseRevision++;
+            showingLibrary = false;
+            status = "";
             waveView = false;
             trail.clear();
             tab = Tab.TRACKS;
@@ -250,7 +285,10 @@ public final class PlayerController {
         }
     }
 
-    public void leavePlatform() {
+    public synchronized void leavePlatform() {
+        if (waveLoading && !waveActive) stopWave();
+        browseRevision++;
+        showingLibrary = false;
         platform = null;
         persist();
     }
@@ -372,7 +410,9 @@ public final class PlayerController {
      */
     public void openYouTubeLink(String text, boolean save) {
         status = T.get("status.opening");
-        youtube.openLink(text).whenComplete((o, ex) -> {
+        long playback = playbackRevision;
+        browse(youtube.openLink(text), (o, ex) -> {
+            if (playback != playbackRevision && !save) return;
             if (ex != null) { status = T.get("status.error", msg(ex)); return; }
             if (platform != Platform.YOUTUBE) selectPlatform(Platform.YOUTUBE);
             waveView = false;
@@ -412,11 +452,13 @@ public final class PlayerController {
 
     public void loginSaved(dev.musicplayer.config.TokenStore.Account a) {
         if (a == null) return;
+        browseRevision++;
         status = T.get("status.logging_in", a.displayName());
         yandex.submitToken(a.token()).whenComplete((v, e) -> status = e == null ? "" : T.get("status.login_failed", msg(e)));
     }
 
     public synchronized void logout() {
+        browseRevision++;
         MusicProvider p = active();
         if (p != null && !p.platform().needsLogin) {
             // SoundCloud и Deezer играют и без аккаунта: отвязываем его, музыку не трогаем
@@ -433,6 +475,9 @@ public final class PlayerController {
         resultsVersion++;
         userQueue.removeIf(t -> provider(t) == p);
         if (playingHere) {
+            playbackRevision++;
+            lyricsRevision++;
+            endFade();
             current = null;
             lyrics = List.of();
             lyricsLoading = false;
@@ -457,7 +502,7 @@ public final class PlayerController {
         status = T.get("status.searching");
         trail.clear();
         if (p == yandex) {
-            yandex.searchAll(q.trim()).whenComplete((all, e) -> {
+            browse(yandex.searchAll(q.trim()), (all, e) -> {
                 if (e != null) { status = T.get("status.search_error", msg(e)); return; }
                 artists = all.artists();
                 albums = all.albums();
@@ -470,7 +515,7 @@ public final class PlayerController {
             return;
         }
         if (p == spotify) {
-            spotify.searchAll(q.trim()).whenComplete((all, e) -> {
+            browse(spotify.searchAll(q.trim()), (all, e) -> {
                 if (e != null) { status = T.get("status.search_error", msg(e)); return; }
                 artists = List.of();
                 albums = List.of();
@@ -485,13 +530,13 @@ public final class PlayerController {
             return;
         }
         if (!p.searchKinds().isEmpty()) {
-            p.browseSearch(q.trim()).whenComplete((all, e) -> {
+            browse(p.browseSearch(q.trim()), (all, e) -> {
                 if (e != null) { status = T.get("status.search_error", msg(e)); return; }
                 applySearch(all);
             });
             return;
         }
-        p.search(q.trim()).whenComplete((r, e) -> {
+        browse(p.search(q.trim()), (r, e) -> {
             if (e != null) { status = T.get("status.search_error", msg(e)); return; }
             setResults(r);
             status = r.isEmpty() ? T.get("status.nothing_found") : "";
@@ -518,7 +563,12 @@ public final class PlayerController {
         showingLibrary = p == local;
         libraryVersion = local.libraryVersion();
         status = T.get("status.loading");
-        p.likedTracks().whenComplete((r, e) -> {
+        int version = libraryVersion;
+        browse(p.likedTracks(), (r, e) -> {
+            if (p == local && version != local.libraryVersion()) {
+                loadLiked();
+                return;
+            }
             if (e != null) { status = T.get("status.error", msg(e)); return; }
             setResults(r);
             resultsAreLiked = true;
@@ -532,10 +582,10 @@ public final class PlayerController {
 
     public void open(MusicEntity e) {
         if (e == null) return;
-        status = T.get("status.opening");
         MusicProvider p = active();
         if (p == null) return;
-        p.open(e).whenComplete((pg, ex) -> {
+        status = T.get("status.opening");
+        browse(p.open(e), (pg, ex) -> {
             if (ex != null) { status = T.get("status.error", msg(ex)); return; }
             waveView = false;
             trail.add(pg);
@@ -546,6 +596,7 @@ public final class PlayerController {
     }
 
     public void back() {
+        browseRevision++;
         if (!trail.isEmpty()) trail.remove(trail.size() - 1);
         refreshLocalPages();   // плейлист могли переименовать
         tab = Tab.TRACKS;
@@ -558,9 +609,10 @@ public final class PlayerController {
     /** Клик по имени артиста в плеере: у трека хранится только имя, поэтому находим страницу поиском. */
     public void openArtistOf(Track t) {
         if (t == null || t.artist() == null || t.artist().isBlank() || !isYandex(t)) return;
-        String name = t.artist().split(",")[0].trim();
+        if (platform != Platform.YANDEX) selectPlatform(Platform.YANDEX);
+        String name = t.artist().split(",", 2)[0].trim();
         status = T.get("status.opening");
-        yandex.searchAll(name).whenComplete((all, ex) -> {
+        browse(yandex.searchAll(name), (all, ex) -> {
             if (ex != null) { status = T.get("status.error", msg(ex)); return; }
             MusicEntity best = all.artists().stream().filter(a -> a.title().equalsIgnoreCase(name)).findFirst()
                     .orElse(all.artists().isEmpty() ? null : all.artists().get(0));
@@ -571,9 +623,10 @@ public final class PlayerController {
 
     public void openAlbumOf(Track t) {
         if (t == null || t.album() == null || t.album().isBlank() || !isYandex(t)) return;
+        if (platform != Platform.YANDEX) selectPlatform(Platform.YANDEX);
         String album = t.album();
         status = T.get("status.opening");
-        yandex.searchAll(t.artist().split(",")[0].trim() + " " + album).whenComplete((all, ex) -> {
+        browse(yandex.searchAll(((t.artist() == null ? "" : t.artist().split(",", 2)[0]) + " " + album).trim()), (all, ex) -> {
             if (ex != null) { status = T.get("status.error", msg(ex)); return; }
             MusicEntity best = all.albums().stream().filter(a -> a.title().equalsIgnoreCase(album)).findFirst()
                     .orElse(all.albums().isEmpty() ? null : all.albums().get(0));
@@ -592,7 +645,7 @@ public final class PlayerController {
         Page pg = page();
         queueSource = pg != null && pg.tracks() == list ? pg.source() : null;
         queueIsLiked = queueSource == null && list == results && resultsAreLiked;
-        queue = list; index = i;
+        queue = List.copyOf(list); index = i;
         history.clear();
         shufflePlan.clear();
         sinceReco = 1;   // первый трек — свой: после smartShuffleEvery своих играет подобранный
@@ -600,9 +653,9 @@ public final class PlayerController {
     }
 
     private void remember(Track prev, Track next) {
-        if (prev == null || prev.id() == null || (next != null && prev.id().equals(next.id()))) return;
+        if (prev == null || prev.id() == null || prev.sameRecording(next)) return;
         synchronized (listened) {
-            listened.removeIf(x -> prev.id().equals(x.id()));
+            listened.removeIf(prev::sameRecording);
             listened.addFirst(prev);
             while (listened.size() > LISTENED_MAX) listened.removeLast();
         }
@@ -631,7 +684,9 @@ public final class PlayerController {
         if (p == null || lockedByShare()) return;
         String q = JACKPOT[java.util.concurrent.ThreadLocalRandom.current().nextInt(JACKPOT.length)];
         status = T.get("status.jackpot", q);
-        p.search(q).whenComplete((list, e) -> {
+        long playback = playbackRevision;
+        browse(p.search(q), (list, e) -> {
+            if (playback != playbackRevision) return;
             if (e != null) { status = T.get("status.search_error", msg(e)); return; }
             if (list == null || list.isEmpty()) { status = T.get("status.nothing_found"); return; }
             playFrom(new ArrayList<>(list.subList(0, 1)), 0);
@@ -645,13 +700,21 @@ public final class PlayerController {
         if (i < 0 || i >= h.size() || lockedByShare()) return;
         Track t = h.get(i);
         Track cur = current;
-        if (waveActive && cur != null && cur.id() != null && !cur.id().equals(t.id())) waveQueue.add(0, cur);
+        if (waveActive && !isYandex(t)) stopWave();
+        if (waveActive && cur != null && isYandex(cur) && !cur.sameRecording(t)) waveQueue.add(0, cur);
         playTrack(t);
     }
 
-    private void playTrack(Track t) {
+    private volatile long playbackRevision;
+
+    private synchronized void playTrack(Track t) {
+        long request = ++playbackRevision;
+        lyricsRevision++;
+        if (t != fadeTarget) endFade();
         remember(current, t);
         current = t;
+        ListeningStats.start(t);
+        if (isYandex(t)) yandex.remote.localStart(t);
         idle = false;
         persist();
         lyrics = List.of();
@@ -662,10 +725,15 @@ public final class PlayerController {
         for (MusicProvider other : providers.values()) if (other != p) other.stop();
         if (p == spotify) spotify.setContext(spotifyContext(t));
         p.play(t).whenComplete((v, e) -> {
-            if (current != t) return;
-            if (e != null) status = T.get("status.play_failed", msg(e));
-            else if (SoundCloudProvider.isPreviewOnly(t.id()) && p == soundcloud) status = T.get("status.sc_preview");
-            else status = p.playNote(t);
+            synchronized (this) {
+                if (current != t || request != playbackRevision) return;
+                if (e != null) {
+                    idle = true; // Play must start a new request after a failed download.
+                    status = T.get("status.play_failed", msg(e));
+                }
+                else if (SoundCloudProvider.isPreviewOnly(t.id()) && p == soundcloud) status = T.get("status.sc_preview");
+                else status = p.playNote(t);
+            }
         });
         refreshPrefetch();
         fetchLyrics(t, p, 0);
@@ -709,8 +777,13 @@ public final class PlayerController {
         Track t = current;
         if (t == null) { status = T.get("status.lyrics_need_track"); return; }
         try {
-            lyrics = dev.musicplayer.lyrics.TrackLyrics.importFile(t, file);
-            lyricsLoading = false;
+            var lines = dev.musicplayer.lyrics.TrackLyrics.importFile(t, file);
+            synchronized (this) {
+                if (!t.sameRecording(current)) return;
+                lyricsRevision++;
+                lyrics = lines;
+                lyricsLoading = false;
+            }
             status = T.get("status.lyrics_saved");
         } catch (java.io.IOException e) {
             status = T.get("status.lyrics_bad_file", msg(e));
@@ -722,7 +795,9 @@ public final class PlayerController {
         if (t == null) return false;
         try {
             List<LyricLine> got = dev.musicplayer.lyrics.TrackLyrics.saveEdited(t, lrc);
-            if (current != null && current.id().equals(t.id())) { lyrics = got; lyricsLoading = false; }
+            synchronized (this) {
+                if (t.sameRecording(current)) { lyricsRevision++; lyrics = got; lyricsLoading = false; }
+            }
             status = T.get("status.lyrics_saved");
             return true;
         } catch (java.io.IOException e) {
@@ -732,9 +807,10 @@ public final class PlayerController {
         }
     }
 
-    public void removeCustomLyrics() {
+    public synchronized void removeCustomLyrics() {
         Track t = current;
         if (t == null) return;
+        lyricsRevision++;
         dev.musicplayer.lyrics.TrackLyrics.removeCustom(t);
         lyrics = List.of();
         lyricsLoading = true;
@@ -751,28 +827,60 @@ public final class PlayerController {
                 return th;
             });
 
+    private volatile long lyricsRevision;
+    public void chooseLyrics(Track t,dev.musicplayer.lyrics.LrcLibClient.Version version) throws java.io.IOException {
+        dev.musicplayer.lyrics.LrcLibClient.choose(t,version);
+        synchronized (this) {
+            if (!t.sameRecording(current)) return;
+            lyricsRevision++;
+            if (version == null) {
+                lyrics = List.of();
+                lyricsLoading = true;
+                fetchLyrics(current, provider(current), 0);
+            } else {
+                lyrics = version.lines();
+                lyricsLoading = false;
+            }
+        }
+    }
+
     private void fetchLyrics(Track t, MusicProvider p, int attempt) {
+        long revision=lyricsRevision;
         LyricsService.fetch(t, p).whenComplete((l, e) -> {
-            if (current != t) return;
-            List<LyricLine> got = e == null && l != null ? l : List.of();
-            if (!got.isEmpty()) { lyrics = got; lyricsLoading = false; return; }
-            if (attempt >= LYRICS_RETRY_MS.length) { lyricsLoading = false; return; }
-            LYRICS_RETRY.schedule(() -> { if (current == t) fetchLyrics(t, p, attempt + 1); },
-                    LYRICS_RETRY_MS[attempt], java.util.concurrent.TimeUnit.MILLISECONDS);
+            synchronized (this) {
+                if (current != t || revision!=lyricsRevision) return;
+                List<LyricLine> got = e == null && l != null ? l : List.of();
+                if (!got.isEmpty()) { lyricsRevision++; lyrics = got; lyricsLoading = false; return; }
+                if (attempt >= LYRICS_RETRY_MS.length) { lyricsLoading = false; return; }
+                LYRICS_RETRY.schedule(() -> {
+                    synchronized (this) {
+                        if (current == t && revision == lyricsRevision) fetchLyrics(t, p, attempt + 1);
+                    }
+                },
+                        LYRICS_RETRY_MS[attempt], java.util.concurrent.TimeUnit.MILLISECONDS);
+            }
         });
     }
 
     /** Включили ещё один источник: если у играющей песни текста нет, ищем заново. */
-    public void lyricsSourcesChanged() {
+    public synchronized void lyricsSourcesChanged() {
         LyricsService.sourcesChanged();
         Track t = current;
-        if (t != null && lyrics.isEmpty()) fetchLyrics(t, provider(t), 0);
+        if (t != null && lyrics.isEmpty()) {
+            lyricsRevision++;
+            lyricsLoading = true;
+            fetchLyrics(t, provider(t), 0);
+        }
     }
 
-    private void onTrackEnd(MusicProvider source) {
-        if (source != engine() || ShareClient.I.listening()) return;   // следующий трек выберет раздающий
+    private synchronized void onTrackEnd(MusicProvider source, long revision) {
+        if (revision != playbackRevision) return;
+        if (source != engine() || idle || ShareClient.I.listening()) return;   // следующий трек выберет раздающий
         Track t = current;
-        if (repeat == Repeat.ONE && t != null) { playTrack(t); return; }
+        if (repeat == Repeat.ONE && t != null && (source != local || local.hasTrack(t.id()))) {
+            playTrack(t);
+            return;
+        }
         advance(false);
     }
 
@@ -803,11 +911,11 @@ public final class PlayerController {
         }
         List<Track> q = queue;
         int n = q.size();
-        if (n == 0) return;
+        if (n == 0) { idle = true; return; }
         if (smart) sinceReco++;
         int ni;
         if (shuffle && n > 1) {
-            history.push(index);
+            if (index >= 0) history.push(index);
             while (history.size() > 50) history.removeLast();
             fillShufflePlan(n);
             ni = shufflePlan.pollFirst();
@@ -825,12 +933,12 @@ public final class PlayerController {
     public synchronized void prev() {
         if (lockedByShare()) return;
         List<Track> q = queue;
-        if (q.isEmpty()) return;
-        if (!idle && engine().positionMs() > 3000) { engine().seek(0); return; }
+        if (!idle && engine().positionMs() > 3000) { seekTo(0); return; }
         if (waveActive) { wavePrev(); return; }
+        if (q.isEmpty()) return;
         shufflePlan.clear();
         if (shuffle && !history.isEmpty()) index = history.pop();
-        else index = (index - 1 + q.size()) % q.size();
+        else index = (Math.max(0, index) - 1 + q.size()) % q.size();
         playTrack(q.get(index));
     }
 
@@ -842,7 +950,7 @@ public final class PlayerController {
         p.seek(p.positionMs());
     }
 
-    public void togglePause() {
+    public synchronized void togglePause() {
         if (ShareClient.I.listening()) { ShareClient.I.toggleLocalPause(); return; }
         if (current == null) return;
         if (idle) { playTrack(current); return; }   // восстановленный трек или конец очереди
@@ -855,11 +963,13 @@ public final class PlayerController {
         seekTo(engine().positionMs() + deltaMs);
     }
 
-    public void seekTo(long ms) {
+    public synchronized void seekTo(long ms) {
         Track t = current;
         if (t == null || idle || lockedByShare()) return;
         long dur = t.durationMs() > 0 ? t.durationMs() : Long.MAX_VALUE;
+        endFade();
         engine().seek(Math.max(0, Math.min(dur - 500, ms)));
+        if (engine() == yandex) yandex.remote.localSeek();
     }
 
     /** Выкл → случайно → Smart Shuffle (если играет Spotify) → выкл. */
@@ -920,13 +1030,74 @@ public final class PlayerController {
 
     public void cycleRepeat() { repeat = Repeat.values()[(repeat.ordinal() + 1) % Repeat.values().length]; persist(); refreshPrefetch(); }
 
+    public synchronized List<Track> ynisonQueue() {
+        List<Track> out = new ArrayList<>();
+        if (current == null || !isYandex(current)) return out;
+        out.add(current);
+        for (Track t : userQueue) if (isYandex(t) && out.size()<100) out.add(t);
+        if (waveActive) {
+            for (Track t : waveQueue) if (out.size()<100 && isYandex(t)) out.add(t);
+        } else if (shuffle) {
+            for (int i : shufflePlan) if (i>=0 && i<queue.size() && out.size()<100 && isYandex(queue.get(i))) out.add(queue.get(i));
+        } else {
+            for (int i=Math.max(0,index+1); i<queue.size() && out.size()<100; i++)
+                if (isYandex(queue.get(i))) out.add(queue.get(i));
+        }
+        return out;
+    }
+
+    public String ynisonSession() { return waveActive ? waveSession : null; }
+
+    public synchronized void acceptRemoteWave(List<Track> tracks, int selected, String sid, String seed, String batch, boolean start) {
+        if (tracks == null || selected < 0 || selected >= tracks.size() || sid == null || sid.isBlank() || lockedByShare()) return;
+        if (start) {
+            stopWave();
+            history.clear();
+            shufflePlan.clear();
+            userQueue.clear();
+            queue = List.of(tracks.get(selected));
+            index = 0;
+            waveSession = sid;
+            waveSeed = seed;
+            waveBatch = batch;
+            waveActive = waveView = true;
+            appliedMood = worldMood;
+            for (int i=0;i<selected;i++) {
+                waveHistory.push(tracks.get(i));
+                waveSeen.add(tracks.get(i).id());
+            }
+        }
+        if (!waveActive || !sid.equals(waveSession)) return;
+        if (start) waveQueue.clear();
+        for (int i=selected+1; i<tracks.size();i++) {
+            Track t=tracks.get(i);
+            if (waveQueue.stream().noneMatch(u -> u.id().equals(t.id()))) waveQueue.add(t);
+        }
+        if (start) playWaveTrack(tracks.get(selected));
+        else { topUpWave(current); refreshPrefetch(); }
+    }
+
+    public synchronized void acceptRemoteQueue(List<Track> tracks, int selected, boolean start) {
+        if (tracks == null || selected < 0 || selected >= tracks.size() || lockedByShare()) return;
+        userQueue.clear();
+        if (start) playFrom(tracks,selected);
+        else {
+            queue = List.copyOf(tracks);
+            index = selected;
+            history.clear();
+            shufflePlan.clear();
+            persist();
+            refreshPrefetch();
+        }
+    }
+
     public List<Track> queueSnapshot() { return new ArrayList<>(userQueue); }
 
-    public void addToQueue(Track t) { if (t != null) { userQueue.add(t); persist(); refreshPrefetch(); } }
+    public synchronized void addToQueue(Track t) { if (t != null) { userQueue.add(t); persist(); refreshPrefetch(); } }
 
-    public void playNext(Track t) { if (t != null) { userQueue.add(0, t); persist(); refreshPrefetch(); } }
+    public synchronized void playNext(Track t) { if (t != null) { userQueue.add(0, t); persist(); refreshPrefetch(); } }
 
-    public void queueRemove(int i) { if (i >= 0 && i < userQueue.size()) { userQueue.remove(i); persist(); refreshPrefetch(); } }
+    public synchronized void queueRemove(int i) { if (i >= 0 && i < userQueue.size()) { userQueue.remove(i); persist(); refreshPrefetch(); } }
 
     public synchronized void queueMoveUp(int i) {
         if (i <= 0 || i >= userQueue.size()) return;
@@ -936,25 +1107,89 @@ public final class PlayerController {
         refreshPrefetch();
     }
 
-    public void playQueued(int i) {
+    public synchronized void playQueued(int i) {
         if (i < 0 || i >= userQueue.size() || lockedByShare()) return;
         Track t = userQueue.remove(i);
         playTrack(t);
     }
 
     /** Убирает локальный трек из библиотеки; файл на диске не удаляется. */
-    public void removeLocal(Track t) {
+    public synchronized void removeLocal(Track t) {
         if (t == null || !local.remove(t.id())) return;
         status = T.get("status.local_removed", t.title());
         // из открытого списка и очереди трек пропадает сразу, а не после следующего поиска
         java.util.function.Predicate<Track> same = x -> x != null && t.id().equals(x.id()) && java.util.Objects.equals(t.provider(), x.provider());
         results = results.stream().filter(same.negate()).toList();
+        resultsVersion++;
         userQueue.removeIf(same);
+        if (queue.stream().anyMatch(same)) {
+            // Keep the cursor just before the next surviving track, even when removing the current one.
+            int kept = 0;
+            for (int i = 0; i <= index && i < queue.size(); i++) if (!same.test(queue.get(i))) kept++;
+            queue = queue.stream().filter(same.negate()).toList();
+            index = kept - 1;
+            history.clear();
+            shufflePlan.clear();
+        }
         persist();
         refreshPrefetch();
     }
 
-    public void clearQueue() { userQueue.clear(); persist(); refreshPrefetch(); }
+    public synchronized void clearQueue() { userQueue.clear(); persist(); refreshPrefetch(); }
+
+    private volatile String worldMood = "", appliedMood = "";
+    private long combatUntil, sampleAt;
+    private volatile int waveRequest;
+
+    // Sample on the client thread. A change only takes effect between tracks.
+    private void sampleWorld() {
+        long now = System.currentTimeMillis();
+        if (now < sampleAt) return;
+        sampleAt = now + 500;
+        var mc = net.minecraft.client.Minecraft.getInstance();
+        if (!PlayerConfig.get().ymAdaptive || mc.level == null || mc.player == null) {
+            combatUntil = 0;
+            worldMood = "";
+            return;
+        }
+        var p = mc.player;
+        if (p.hurtTime > 0) combatUntil = now + 45000;
+
+        if (now < combatUntil || p.getDeltaMovement().lengthSqr() > 0.9) worldMood = "active";
+        else if (p.getY() < 32 || mc.level.isRaining() || mc.level.getSkyDarken() >= 7) worldMood = "calm";
+        else worldMood = "fun";
+    }
+
+    public String adaptiveMood() { return worldMood; }
+
+    public void showCloudHistory() {
+        status = T.get("status.loading");
+        browse(yandex.cloudHistory(), (tracks,error) -> {
+            if (platform != Platform.YANDEX) return;
+            if (error != null) { status = T.get("status.error",msg(error)); return; }
+            waveView = showingLibrary = resultsAreLiked = false;
+            trail.clear();
+            tab = Tab.TRACKS;
+            setResults(tracks);
+            status = tracks.isEmpty() ? T.get("player.history_empty") : T.get("wave.cloud");
+        });
+    }
+
+    public synchronized void seededWave(String seed) {
+        if (platform != Platform.YANDEX || lockedByShare() || seed.isBlank()) return;
+        stopWave();
+        startWave(seed);
+    }
+
+    public synchronized void artistWave(Track t) {
+        int request = waveRequest;
+        status = T.get("status.loading");
+        yandex.artistSeed(t).whenComplete((seed,error) -> net.minecraft.client.Minecraft.getInstance().execute(() -> {
+            if (request != waveRequest || current != t || platform != Platform.YANDEX) return;
+            if (error != null) status = T.get("status.error",msg(error));
+            else seededWave(seed);
+        }));
+    }
 
     public synchronized void startWave() { startWave(YandexMusicProvider.WAVE_SEED); }
 
@@ -973,12 +1208,15 @@ public final class PlayerController {
         waveLoading = true;
         waveSeed = seed;
         status = T.get("status.wave_starting");
-        yandex.waveStart(seed).whenComplete((b, e) -> {
-            waveLoading = false;
-            if (!seed.equals(waveSeed)) return;
-            if (e != null) { status = T.get("status.wave_failed", msg(e)); waveView = false; return; }
-            if (b.tracks().isEmpty()) { status = T.get("status.wave_empty"); waveView = false; return; }
+        int request = ++waveRequest;
+        appliedMood = YandexMusicProvider.WAVE_SEED.equals(seed) && PlayerConfig.get().ymAdaptive ? worldMood : "";
+        yandex.waveStart(seed, appliedMood).whenComplete((b, e) -> {
             synchronized (this) {
+                if (request != waveRequest) return;
+                waveLoading = false;
+                if (!seed.equals(waveSeed)) return;
+                if (e != null) { status = T.get("status.wave_failed", msg(e)); waveView = false; return; }
+                if (b.tracks().isEmpty()) { status = T.get("status.wave_empty"); waveView = false; return; }
                 userQueue.clear();
                 waveSession = b.sessionId();
                 waveBatch = b.batchId();
@@ -996,6 +1234,9 @@ public final class PlayerController {
 
     /** Останавливает режим волны (музыка при этом играет дальше, как обычный трек). */
     public synchronized void stopWave() {
+        waveRequest++;
+        if (waveLoading || waveStalled) status = "";
+        waveFetching = waveStalled = false;
         waveActive = false;
         waveLoading = false;
         waveView = false;
@@ -1005,8 +1246,8 @@ public final class PlayerController {
         waveSeen.clear();
     }
 
-    public void toggleWave() {
-        if (waveActive && waveView) stopWave();
+    public synchronized void toggleWave() {
+        if ((waveActive || waveLoading) && waveView) stopWave();
         else startWave();
     }
 
@@ -1062,40 +1303,58 @@ public final class PlayerController {
         waveFetching = true;
         String sid = waveSession;
         Track last = waveQueue.isEmpty() ? justStarted : waveQueue.get(waveQueue.size() - 1);
+        int epoch = waveRequest;
         yandex.waveMore(sid, waveSeed, waveHistoryIds()).whenComplete((b, e) -> {
-            waveFetching = false;
-            if (e != null) { status = T.get("status.wave_no_answer", msg(e)); waveStalled = false; idle = true; return; }
-            if (!waveActive || !sid.equals(waveSession)) return;
-            waveSession = b.sessionId();           // при сбое сервер мог открыть новую сессию
-            waveBatch = b.batchId();
-            for (Track t : fresh(b.tracks())) if (t.id() != null && !t.id().equals(last.id())) waveQueue.add(t);
-            refreshPrefetch();
-            if (waveStalled && !waveQueue.isEmpty()) {          // трек кончился раньше, чем пришла пачка
-                waveStalled = false;
-                synchronized (this) { status = ""; playWaveTrack(waveQueue.remove(0)); }
+            synchronized (this) {
+                if (epoch != waveRequest || !waveActive || !sid.equals(waveSession)) return;
+                waveFetching = false;
+                if (e != null) { status = T.get("status.wave_no_answer", msg(e)); if (waveStalled) idle = true; waveStalled = false; return; }
+                waveSession = b.sessionId();           // при сбое сервер мог открыть новую сессию
+                waveBatch = b.batchId();
+                for (Track t : fresh(b.tracks())) if (t.id() != null && !t.id().equals(last.id())) waveQueue.add(t);
+                refreshPrefetch();
+                if (waveStalled && !waveQueue.isEmpty()) {          // трек кончился раньше, чем пришла пачка
+                    waveStalled = false;
+                    status = ""; playWaveTrack(waveQueue.remove(0));
+                } else if (waveStalled) {
+                    waveStalled=false;
+                    idle=true;
+                    status=T.get("status.wave_empty");
+                }
             }
         });
     }
 
     private synchronized void waveAdvance(boolean skipped) {
         Track prev = current;
-        if (prev != null) {
+        if (prev != null && isYandex(prev) && !waveStalled) {
             yandex.waveFeedback(waveSession, waveBatch, skipped ? "skip" : "trackFinished", prev.id(),
                     yandex.positionMs() / 1000.0);
             waveHistory.push(prev);
             while (waveHistory.size() > 20) waveHistory.removeLast();
+        }
+        String desiredMood = PlayerConfig.get().ymAdaptive ? worldMood : "";
+        if (YandexMusicProvider.WAVE_SEED.equals(waveSeed) && !desiredMood.equals(appliedMood)) {
+            boolean viewing = waveView;
+            stopWave();
+            startWave();
+            waveView = viewing;
+            return;
         }
         if (!waveQueue.isEmpty()) { playWaveTrack(waveQueue.remove(0)); return; }
         if (waveFetching) { waveStalled = true; status = T.get("status.wave_next"); return; }
         waveFetching = true;
         waveLoading = true;
         String sid = waveSession;
+        int epoch = waveRequest;
         yandex.waveMore(sid, waveSeed, waveHistoryIds()).whenComplete((b, e) -> {
-            waveFetching = false;
-            waveLoading = false;
-            if (e != null) { status = T.get("status.wave_no_answer", msg(e)); idle = true; return; }
             synchronized (this) {
-                if (!waveActive || !sid.equals(waveSession) || b.tracks().isEmpty()) return;
+                if (epoch != waveRequest || !waveActive || !sid.equals(waveSession)) return;
+                waveFetching = false;
+                waveLoading = false;
+                waveStalled = false;
+                if (e != null) { status = T.get("status.wave_no_answer", msg(e)); idle = true; return; }
+                if (b.tracks().isEmpty()) { status = T.get("status.wave_empty"); idle = true; return; }
                 waveSession = b.sessionId();
                 waveBatch = b.batchId();
                 waveQueue.addAll(fresh(b.tracks()));
@@ -1109,7 +1368,7 @@ public final class PlayerController {
         Track back = waveHistory.poll();
         if (back == null) { yandex.seek(0); return; }
         Track cur = current;
-        if (cur != null) waveQueue.add(0, cur);
+        if (cur != null && isYandex(cur)) waveQueue.add(0, cur);
         playTrack(back);
     }
 
@@ -1117,14 +1376,14 @@ public final class PlayerController {
     public synchronized void playWaveIndex(int i) {
         if (!waveActive || i <= 0 || i > waveQueue.size() || lockedByShare()) return;
         Track cur = current;
-        if (cur != null) yandex.waveFeedback(waveSession, waveBatch, "skip", cur.id(), yandex.positionMs() / 1000.0);
+        if (cur != null && isYandex(cur)) yandex.waveFeedback(waveSession, waveBatch, "skip", cur.id(), yandex.positionMs() / 1000.0);
         for (int k = 0; k < i - 1; k++) waveQueue.remove(0);
         playWaveTrack(waveQueue.remove(0));
     }
 
     public void waveDislike() {
         Track t = current;
-        if (t == null || !waveActive || lockedByShare()) return;
+        if (t == null || !isYandex(t) || !waveActive || lockedByShare()) return;
         yandex.dislike(t).whenComplete((v, e) -> { if (e != null) status = T.get("status.dislike_failed", msg(e)); });
         next();
     }
@@ -1194,6 +1453,9 @@ public final class PlayerController {
 
     /** Своя музыка замолкает сразу, даже если у раздающего пока ничего не играет. */
     public synchronized void enterShared() {
+        playbackRevision++;
+        lyricsRevision++;
+        endFade();
         stopWave();
         for (MusicProvider p : providers.values()) p.stop();
         current = null;
@@ -1223,6 +1485,7 @@ public final class PlayerController {
     }
 
     public synchronized void leaveShared() {
+        playbackRevision++;
         for (MusicProvider p : providers.values()) p.stop();
         idle = true;
         status = "";
@@ -1261,8 +1524,71 @@ public final class PlayerController {
         else setVolume(st.preMuteVolume);
     }
 
+    private dev.musicplayer.audio.AudioEngine.Tail tail;
+    private Track fadeTarget;
+    private long fadeLength, fadeDeadline;
+    private boolean tailPaused, fadeStarted;
+    private float incoming=1;
+
+    private Track fadeNext() {
+        if (!userQueue.isEmpty()) return userQueue.get(0);
+        if (waveActive) {
+            if (PlayerConfig.get().ymAdaptive && !appliedMood.equals(worldMood)) return null;
+            return waveQueue.isEmpty()?null:waveQueue.get(0);
+        }
+        int n=queue.size();
+        if (n<2 || index<0) return null;
+        if (shuffle) { fillShufflePlan(n); return queue.get(shufflePlan.peekFirst()); }
+        return index+1<n?queue.get(index+1):repeat==Repeat.ALL?queue.get(0):null;
+    }
+
+    private void endFade() {
+        if (tail==null) return;
+        tail.finish();
+        tail=null;
+        fadeTarget=null;
+        incoming=1;
+        applyVolume(true);
+    }
+
+    private synchronized void tickFade() {
+        PlayerConfig cfg=PlayerConfig.get();
+        if (!cfg.crossfade || idle || current==null || ShareClient.I.listening() || engine()==spotify) {
+            endFade();
+            return;
+        }
+        MusicProvider source=engine();
+        if (tail!=null) {
+            if (current!=fadeTarget || (!fadeStarted && System.nanoTime()>fadeDeadline)) {endFade();return;}
+            if (source.isPlaying()) fadeStarted=true;
+            boolean paused=fadeStarted && !source.isPlaying();
+            if (paused!=tailPaused) {tailPaused=paused;tail.pause(paused);}
+            double x=Math.min(1,Math.max(0,source.positionMs()/(double)fadeLength));
+            if (x>=1) {endFade();return;}
+            incoming=(float)Math.sin(x*Math.PI/2);
+            tail.gain(curve(volume)*GameVolume.factor()*(float)Math.cos(x*Math.PI/2));
+            return;
+        }
+        if (!source.isPlaying() || repeat==Repeat.ONE || current.durationMs()<=0) return;
+        long remaining=current.durationMs()-source.positionMs();
+        if (remaining<250 || remaining>Math.min(cfg.fadeSeconds*1000L,current.durationMs()/2)) return;
+        Track next=fadeNext();
+        if (next==null || provider(next)!=source || next.durationMs()<=0 || next.durationMs()/2<remaining) return;
+        if (source!=local && !source.isCached(next.id())) return;
+        tail=source.detachForFade();
+        if (tail==null) return;
+        tailPaused=fadeStarted=false;
+        fadeLength=remaining;
+        fadeTarget=next;
+        fadeDeadline=System.nanoTime()+remaining*1000000L;
+        incoming=0;
+        applyVolume(true);
+        advance(false);
+        if (current!=next) endFade();
+    }
+
     private void applyVolume(boolean force) {
-        float eff = curve(volume) * GameVolume.factor();
+        float eff = curve(volume) * GameVolume.factor() * incoming;
         if (!force && Math.abs(eff - lastApplied) < 0.002f) return;
         lastApplied = eff;
         // Громкость Spotify — это громкость его приложения: не глушим её, когда игра теряет фокус

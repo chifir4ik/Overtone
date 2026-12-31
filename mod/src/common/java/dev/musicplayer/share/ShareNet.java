@@ -28,8 +28,14 @@ public final class ShareNet {
         }
     }
 
-    public static void send(byte[] data) {
-        if (canSend()) toServer.accept(data);
+    public static boolean send(byte[] data) {
+        if (!canSend()) return false;
+        try {
+            toServer.accept(data);
+            return true;
+        } catch (IllegalStateException disconnected) {
+            return false;
+        }
     }
 
     public static void received(byte[] data) { fromServer.accept(data); }

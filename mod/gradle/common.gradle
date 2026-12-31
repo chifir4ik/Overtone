@@ -35,6 +35,12 @@ sourceSets.main {
     ].collect { rootProject.file(it) }
 }
 
+// A mod-specific resource avoids picking up a neighbouring mod's loader manifest.
+processResources {
+    inputs.property 'overtoneVersion', mod_version
+    filesMatching('dev/musicplayer/version.txt') { expand(version: mod_version) }
+}
+
 // Лицензии должны идти вместе с бинарником (MIT SpotifyMusicMod — обязательно)
 tasks.named('jar') {
     from(rootProject.file('LICENSE'))

@@ -41,7 +41,19 @@ final class LyricsCache {
 
     private static String key(Track t) { return (t.provider() == null ? "yandex" : t.provider()) + ":" + t.id(); }
 
-    private static Path file(Track t) { return dir().resolve(key(t).replaceAll("[^A-Za-z0-9._-]", "_") + ".json"); }
+    private static String name(Track t) {
+        return java.util.UUID.nameUUIDFromBytes(key(t).getBytes(StandardCharsets.UTF_8)) + ".json";
+    }
+    private static Path file(Track t) { return dir().resolve("v2-"+name(t)); }
+    private static Path choice(Track t) { return Env.configDir().resolve("overtone-lrclib").resolve(name(t)); }
+    static List<LyricLine> selected(Track t) { return read(choice(t),true); }
+    static void select(Track t,List<LyricLine> lines) throws IOException {
+        if (lines.isEmpty()) {
+            Files.deleteIfExists(choice(t));
+            Files.deleteIfExists(file(t));
+            MISSING.remove(key(t));
+        } else write(choice(t),lines);
+    }
 
     static boolean missing(Track t) {
         Long at = MISSING.get(key(t));
@@ -54,13 +66,16 @@ final class LyricsCache {
 
     /** Пусто — в кэше нет или запись устарела. */
     static List<LyricLine> get(Track t) {
-        Path f = file(t);
+        return read(file(t),false);
+    }
+
+    private static List<LyricLine> read(Path f,boolean pinned) {
         if (!Files.isRegularFile(f)) return List.of();
         try {
             JsonObject o = JsonParser.parseString(Files.readString(f, StandardCharsets.UTF_8)).getAsJsonObject();
             if (o.has("credit")) return List.of();   // тексты убранного Spicy Lyrics: их нельзя показывать без подписи
             boolean synced = o.get("synced").getAsBoolean();
-            if (System.currentTimeMillis() - o.get("at").getAsLong() > (synced ? SYNCED_TTL_MS : PLAIN_TTL_MS)) return List.of();
+            if (!pinned && System.currentTimeMillis() - o.get("at").getAsLong() > (synced ? SYNCED_TTL_MS : PLAIN_TTL_MS)) return List.of();
             List<LyricLine> lines = new ArrayList<>();
             for (JsonElement e : o.getAsJsonArray("lines")) lines.add(fromJson(e.getAsJsonObject(), synced));
             return lines;
@@ -107,6 +122,12 @@ final class LyricsCache {
     static void put(Track t, List<LyricLine> lines) {
         if (lines.isEmpty()) return;
         MISSING.remove(key(t));
+        try { write(file(t),lines); }
+        catch (IOException e) { MusicPlayerMod.LOGGER.debug("Lyrics cache write failed: {}",e.getMessage()); return; }
+        if (++writes % 50 == 0) trim();
+    }
+
+    private static void write(Path f,List<LyricLine> lines) throws IOException {
         boolean synced = lines.get(0).timeMs() != LyricLine.UNSYNCED;
         JsonObject o = new JsonObject();
         o.addProperty("at", System.currentTimeMillis());
@@ -114,16 +135,12 @@ final class LyricsCache {
         JsonArray arr = new JsonArray();
         for (LyricLine l : lines) arr.add(toJson(l, synced));
         o.add("lines", arr);
+        Files.createDirectories(f.getParent());
+        Path tmp = Files.createTempFile(f.getParent(),"lyrics-",".tmp");
         try {
-            Files.createDirectories(dir());
-            Path f = file(t), tmp = f.resolveSibling(f.getFileName() + ".tmp");
-            Files.writeString(tmp, o.toString(), StandardCharsets.UTF_8);
-            Files.move(tmp, f, StandardCopyOption.REPLACE_EXISTING);
-        } catch (IOException e) {
-            MusicPlayerMod.LOGGER.debug("Lyrics cache write failed: {}", e.getMessage());
-            return;
-        }
-        if (++writes % 50 == 0) trim();
+            Files.writeString(tmp,o.toString(),StandardCharsets.UTF_8);
+            Files.move(tmp,f,StandardCopyOption.REPLACE_EXISTING);
+        } finally { Files.deleteIfExists(tmp); }
     }
 
     private static void trim() {

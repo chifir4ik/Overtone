@@ -36,6 +36,7 @@ public interface MusicProvider {
     CompletableFuture<Void> play(Track t);
     /** Полностью останавливает звук и отменяет загрузку (переключение на другую площадку). */
     void stop();
+    default dev.musicplayer.audio.AudioEngine.Tail detachForFade() { return null; }
     void pause();
     void resume();
     void seek(long positionMs);

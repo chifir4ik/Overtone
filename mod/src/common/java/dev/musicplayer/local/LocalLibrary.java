@@ -34,7 +34,7 @@ public final class LocalLibrary {
     public static final Set<String> PCM = Set.of("wav", "wave", "aif", "aiff", "au");
     public static final Set<String> FLAC = Set.of("flac");
     public static final Set<String> OGG = Set.of("ogg", "oga");
-    /** ALAC внутри MP4 не играется, только AAC. */
+    /** AAC или Apple Lossless в контейнере MPEG-4. */
     public static final Set<String> MP4 = Set.of("m4a", "mp4", "m4b");
 
     public enum Kind { MP3, PCM, FLAC, OGG, MP4 }

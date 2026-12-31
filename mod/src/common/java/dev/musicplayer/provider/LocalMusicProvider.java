@@ -27,7 +27,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
-/** Музыка с компьютера: mp3, flac, ogg (Vorbis), m4a (AAC) и wav/aiff/au. Аккаунт не нужен, ничего не уходит в сеть. */
+/** Музыка с компьютера: mp3, flac, ogg (Vorbis), m4a (AAC/ALAC) и wav/aiff/au. Аккаунт не нужен, ничего не уходит в сеть. */
 public final class LocalMusicProvider implements MusicProvider, ReserveSource {
     private static final long MAX_FILE_BYTES = 400L << 20;
 
@@ -51,6 +51,8 @@ public final class LocalMusicProvider implements MusicProvider, ReserveSource {
     @Override public String likedLabel() { return T.get("liked.library"); }
 
     public void refresh() { library.rescan(); }
+
+    public boolean hasTrack(String id) { return library.pathOf(id) != null; }
 
     public int libraryVersion() { return library.version(); }
 
@@ -105,7 +107,7 @@ public final class LocalMusicProvider implements MusicProvider, ReserveSource {
 
     @Override public CompletableFuture<List<Track>> likedTracks() { return Background.run(() -> library.search("")); }
 
-    @Override public CompletableFuture<Void> play(Track t) {
+    @Override public synchronized CompletableFuture<Void> play(Track t) {
         int my = generation.incrementAndGet();
         engine.stop();
         return Background.run(() -> {
@@ -143,6 +145,10 @@ public final class LocalMusicProvider implements MusicProvider, ReserveSource {
         if (LocalLibrary.kindOf(file) == LocalLibrary.Kind.PCM) throw new IOException("PCM");
         if (Files.size(file) > StreamingProvider.MAX_TRACK_BYTES) throw new IOException(T.get("err.file_too_big"));
         return Files.readAllBytes(file);
+    }
+
+    @Override public synchronized AudioEngine.Tail detachForFade() {
+        return engine.detach();
     }
 
     @Override public synchronized void stop() {

@@ -38,7 +38,7 @@ public final class UpdateChecker {
     private static final Pattern VER = Pattern.compile("(\\d+)\\.(\\d+)\\.(\\d+)");
 
     private static volatile boolean started;
-    /** Новая версия (например «0.2.4») или null, пока её нет. */
+    /** Новая версия (например «0.2.5») или null, пока её нет. */
     private static volatile String latest;
     /** Пользователь закрыл плашку крестиком: до следующего запуска не показываем. */
     private static volatile boolean dismissed;
@@ -97,6 +97,7 @@ public final class UpdateChecker {
             Matcher m = VER.matcher(name);
             if (!m.find()) continue;
             String v = m.group();
+            if (parse(v) == null) continue;
             if (best == null || compare(v, best) > 0) best = v;
         }
         return best;
@@ -117,11 +118,19 @@ public final class UpdateChecker {
                 }
             }
         }
-        if (!anyLoader) myLoader = !low.contains(loader.equals("fabric") ? "neoforge" : "fabric");
         if (anyLoader && !myLoader) return false;
-        return !anyGame || game == null || myGame;
+        if (!anyLoader && loader != null) {
+            Matcher label = FILE_LOADER.matcher(low);
+            if (label.find() && !label.group(1).equals(loader)) return false;
+        }
+        if (game == null) return true;
+        if (anyGame) return myGame;
+        Matcher version = FILE_GAME.matcher(low);
+        return !version.find() || version.group(1).equals(game);
     }
 
+    private static final Pattern FILE_LOADER = Pattern.compile("(?:^|[-_. ])(fabric|neoforge|forge|quilt)(?=[-_. ]|$)");
+    private static final Pattern FILE_GAME = Pattern.compile("(?:^|[-_. ])mc(\\d+\\.\\d+(?:\\.\\d+)?)");
     private static final Pattern VER_GAME = Pattern.compile("\\d+\\.\\d+(\\.\\d+)?");
 
     private static String str(JsonObject o, String k) {
@@ -133,7 +142,8 @@ public final class UpdateChecker {
         if (v == null) return null;
         Matcher m = VER.matcher(v);
         if (!m.find()) return null;
-        return new int[]{Integer.parseInt(m.group(1)), Integer.parseInt(m.group(2)), Integer.parseInt(m.group(3))};
+        try { return new int[]{Integer.parseInt(m.group(1)), Integer.parseInt(m.group(2)), Integer.parseInt(m.group(3))}; }
+        catch (NumberFormatException malformed) { return null; }
     }
 
     static int compare(String a, String b) {

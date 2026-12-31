@@ -17,7 +17,7 @@ import java.util.function.Consumer;
 public final class Mp3Player implements AudioEngine {
     private byte[] data;
     private Runnable onEnd;
-    private Session session;
+    private volatile Session session;
     private volatile boolean paused;
     private volatile float volume = 0.8f;
     private volatile long lastPositionMs;
@@ -85,7 +85,34 @@ public final class Mp3Player implements AudioEngine {
         session = null;
     }
 
-    private final class Session implements Runnable {
+    @Override public synchronized Tail detach() {
+        Session s=session;
+        if (s==null || !s.alive || s.out==null || paused) return null;
+        s.detached=true;
+        session=null;
+        data=null;
+        return s;
+    }
+
+    private final class Session implements Runnable, Tail {
+        final AudioEffects effects=new AudioEffects();
+        volatile boolean detached, tailPaused;
+        public void gain(float value) {
+            PcmOut output=out;
+            if(output!=null && alive && !stop) output.setVolume(value);
+        }
+        public void pause(boolean value) {
+            tailPaused=value;
+            PcmOut output=out;
+            if(output!=null && alive && !stop) {
+                if(value) output.stop(); else output.start();
+            }
+        }
+        public void finish() {
+            stop=true;
+            PcmOut output=out;
+            if(output!=null && alive) try {output.stop(); output.flush();} catch(Exception ignored) {}
+        }
         final byte[] mp3;
         final long baseTarget;
         final Runnable end;
@@ -102,7 +129,7 @@ public final class Mp3Player implements AudioEngine {
         private void startWatchdog(PcmOut l) {
             Thread wd = new Thread(() -> {
                 try { Thread.sleep(2500); } catch (InterruptedException e) { return; }
-                if (stop || !alive || paused) return;
+                if (stop || detached || !alive || paused) return;
                 long pos = l.microsecondPosition();
                 dev.musicplayer.MusicPlayerMod.LOGGER.info("Audio: after 2.5 s position={} us, running={}", pos, l.isRunning());
                 if (pos <= 0) {
@@ -171,7 +198,7 @@ public final class Mp3Player implements AudioEngine {
                                 f.getSampleRate(), f.getChannels(), l.describe());
                         startWatchdog(l);
                     }
-                    while (paused && !stop) {
+                    while ((detached ? tailPaused : paused) && !stop) {
                         if (out.isRunning()) out.stop();
                         Thread.sleep(30);
                     }
@@ -187,13 +214,14 @@ public final class Mp3Player implements AudioEngine {
                         b[2 * i] = (byte) s[i];
                         b[2 * i + 1] = (byte) (s[i] >> 8);
                     }
+                    effects.process(b,b.length,lf.getChannels(),lf.getSampleRate());
                     out.write(b, 0, b.length);
                     bs.closeFrame();
                 }
                 if (!stop && out != null) out.drain();
-                if (!stop && end != null) { lastPositionMs = position(); end.run(); }
+                if (!stop && !detached && end != null) { lastPositionMs = position(); end.run(); }
             } catch (Throwable e) {
-                if (!stop) {
+                if (!stop && !detached) {
                     dev.musicplayer.MusicPlayerMod.LOGGER.warn("Audio session failed", e);
                     Consumer<Throwable> cb = onError;
                     if (cb != null) cb.accept(e);

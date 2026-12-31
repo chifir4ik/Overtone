@@ -91,7 +91,7 @@ public final class AppleMusicProvider extends StreamingProvider {
         try { dur = Long.parseLong(Json.str(o, "trackTimeMillis")); } catch (NumberFormatException ignored) {}
         String album = Json.str(o, "collectionName");
         return new Track(id, Json.str(o, "trackName"), Json.str(o, "artistName"), album.isEmpty() ? null : album, dur,
-                cover(o), Platform.APPLE.id);
+                cover(o), Platform.APPLE.id, Json.str(o,"primaryGenreName"),null);
     }
 
     private static String cover(JsonObject o) {

@@ -3,12 +3,18 @@ package dev.musicplayer.compat;
 import com.mojang.blaze3d.vertex.PoseStack;
 import dev.musicplayer.font.LyricFonts;
 import net.minecraft.util.FormattedCharSequence;
-import org.joml.Vector3f;
 
 /** Приёмник текста в мире на один кадр. Способ рисования зависит от версии игры. */
 public abstract class WorldText {
     public abstract void text(PoseStack pose, float x, float y, FormattedCharSequence seq,
                               boolean shadow, boolean seeThrough, int argb);
+
+    /** Signed distance in text space, away from the viewer even for a rotated billboard. */
+    public static float behind(PoseStack pose) {
+        org.joml.Matrix4f m = pose.last().pose();
+        float dot = m.m20()*m.m30() + m.m21()*m.m31() + m.m22()*m.m32();
+        return dot < 0 ? -0.6f : 0.6f;
+    }
 
     /**
      * Текст с тенью. С обычным шрифтом всё как раньше (тень делает сама игра). У выбранного шрифта буквы толстые, и
@@ -20,16 +26,11 @@ public abstract class WorldText {
             text(pose, x, y, seq, shadow, seeThrough, argb);
             return;
         }
-        // куда смотрит +Z текста относительно зрителя: к нему (тогда тень уводим в -Z) или от него
-        org.joml.Matrix4f m = pose.last().pose();
-        Vector3f at = m.transformPosition(new Vector3f(0f, 0f, 0f));
-        Vector3f dir = m.transformDirection(new Vector3f(0f, 0f, 1f));
-        float toViewer = -(dir.x * at.x + dir.y * at.y + dir.z * at.z);
-        float back = toViewer > 0f ? -0.6f : 0.6f;   // вглубь: против взгляда зрителя
+        float back = behind(pose);
         int dark = (argb & 0xFF000000) | (((argb >> 16 & 255) >> 2) << 16) | (((argb >> 8 & 255) >> 2) << 8) | ((argb & 255) >> 2);
         pose.pushPose();
         pose.translate(0f, 0f, back);
-        text(pose, x + 1f, y + 1f, seq, false, seeThrough, dark);
+        text(pose, x + 1f, y + 1f, seq, false, false, dark);
         pose.popPose();
         text(pose, x, y, seq, false, seeThrough, argb);
     }

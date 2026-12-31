@@ -57,8 +57,9 @@ public final class SavedPlaylists {
             data.add(0, e);
         }
         try {
-            Files.createDirectories(path().getParent());
-            Files.writeString(path(), GSON.toJson(data), StandardCharsets.UTF_8);
-        } catch (Exception ignored) {}
+            ConfigFile.write(path(), GSON.toJson(data));
+        } catch (Exception e) {
+            dev.musicplayer.MusicPlayerMod.LOGGER.warn("Could not save SavedPlaylists", e);
+        }
     }
 }
